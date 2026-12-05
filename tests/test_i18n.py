@@ -20,6 +20,7 @@ def test_translations_switch():
         assert i18n.tr('Исключения ({count})', count=2) == 'Exclusions (2)'
         assert i18n.tr('Тщательное сканирование') == 'Thorough scan'
         assert i18n.tr('Тщательных находок: {count}', count=2) == 'Thorough findings: 2'
+        assert i18n.tr('Сканировать снова') == 'Scan again'
         assert i18n.element_word(1) == 'element'
         assert i18n.element_word(2) == 'elements'
         assert i18n.decimal(1.5) == '1.5'

@@ -51,12 +51,13 @@ def card() -> Tuple[QFrame, QVBoxLayout]:
 
 def page_header(title: str, subtitle: str) -> QWidget:
     holder = QWidget()
-    holder.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+    holder.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
     layout = QVBoxLayout(holder)
     layout.setContentsMargins(0, 0, 0, 4)
     layout.setSpacing(4)
     title_label = QLabel(title)
     title_label.setObjectName('PageTitle')
+    title_label.setWordWrap(True)
     subtitle_label = QLabel(subtitle)
     subtitle_label.setObjectName('PageSubtitle')
     subtitle_label.setWordWrap(True)
@@ -81,6 +82,7 @@ class ScanPage(QWidget):
         self._recommended: Dict[str, bool] = {}
         self._option_boxes: Dict[str, QCheckBox] = {}
         self._stale = False
+        self._inplace_scan = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -249,6 +251,12 @@ class ScanPage(QWidget):
         self._back.setObjectName('Secondary')
         self._back.clicked.connect(self.show_form)
         header.addWidget(self._back, 0, Qt.AlignmentFlag.AlignTop)
+        self._rescan = QPushButton('Сканировать снова')
+        self._rescan.setObjectName('Secondary')
+        self._rescan.setToolTip(i18n.tr(
+            'Запустить сканирование заново с теми же разделами'))
+        self._rescan.clicked.connect(self.rescan)
+        header.addWidget(self._rescan, 0, Qt.AlignmentFlag.AlignTop)
         layout.addLayout(header)
 
         self._count = QLabel('Найдено элементов: 0')
@@ -404,6 +412,7 @@ class ScanPage(QWidget):
         self._result_progress = QProgressBar()
         self._result_progress.setRange(0, 0)
         self._result_progress.setMinimumHeight(10)
+        self._result_progress.setMinimumWidth(180)
         self._result_progress.setVisible(False)
         self._result_status = QLabel('')
         self._result_status.setObjectName('Muted')
@@ -416,14 +425,18 @@ class ScanPage(QWidget):
         actions.addWidget(self._mark_all)
         actions.addWidget(self._unmark_all)
         actions.addWidget(self._exclude)
-        actions.addWidget(self._result_progress, 1)
-        actions.addWidget(self._result_status, 1)
+        actions.addStretch(1)
         actions.addWidget(self._fix)
         self._actions_holder = QWidget()
         self._actions_holder.setLayout(actions)
         self._actions_holder.setSizePolicy(QSizePolicy.Policy.Preferred,
                                            QSizePolicy.Policy.Maximum)
         layout.addWidget(self._actions_holder)
+        status_row = QHBoxLayout()
+        status_row.setSpacing(14)
+        status_row.addWidget(self._result_status, 1)
+        status_row.addWidget(self._result_progress)
+        layout.addLayout(status_row)
         self._results_hint = QLabel('')
         self._results_hint.setObjectName('Muted')
         self._results_hint.setWordWrap(True)
@@ -451,6 +464,13 @@ class ScanPage(QWidget):
 
     # --- сканирование ----------------------------------------------------
     def start_scan(self) -> None:
+        self._start_scan(in_place=False)
+
+    def rescan(self) -> None:
+        """Запустить скан не уходя с результатов: список заменится новым."""
+        self._start_scan(in_place=True)
+
+    def _start_scan(self, in_place: bool) -> None:
         if self._running():
             return
         options = ScanOptions(**{name: box.isChecked()
@@ -461,12 +481,19 @@ class ScanPage(QWidget):
                                     i18n.tr('Отметьте хотя бы один раздел сканирования.'))
             return
         output = config.reports_dir(config.load())
-        self.show_form()
+        self._inplace_scan = in_place
+        if in_place:
+            self._result_status.setText(i18n.tr('Сканирование...'))
+            self._result_progress.setVisible(True)
+            self._rescan.setEnabled(False)
+            self._update_fix_state()
+            self._show_results()
+        else:
+            self.show_form()
         self._start.setEnabled(False)
         self._deep.setEnabled(False)
         self._stop.setVisible(True)
         self._stop.setEnabled(True)
-        self._stale = False
         self._status.setText(i18n.tr('Сканирование...'))
         self._progress.setVisible(True)
         self._set_results_hint('')
@@ -491,7 +518,14 @@ class ScanPage(QWidget):
         self._deep.setEnabled(True)
         self._stop.setVisible(False)
         self._progress.setVisible(False)
-        self._status.setText(i18n.tr('Сканирование отменено.'))
+        text = i18n.tr('Сканирование отменено.')
+        self._status.setText(text)
+        if self._inplace_scan:
+            self._inplace_scan = False
+            self._result_progress.setVisible(False)
+            self._result_status.setText(text)
+            self._rescan.setEnabled(True)
+            self._update_fix_state()
         self._log('Сканирование отменено пользователем')
         self.show_form()
 
@@ -500,7 +534,10 @@ class ScanPage(QWidget):
                     or (self._fix_worker and self._fix_worker.isRunning()))
 
     def _on_progress(self, message: str) -> None:
-        self._status.setText(i18n.tr(message))
+        text = i18n.tr(message)
+        self._status.setText(text)
+        if self._inplace_scan:
+            self._result_status.setText(text)
 
     def _on_scanned(self, bundle: ScanBundle) -> None:
         result = bundle.result
@@ -511,6 +548,12 @@ class ScanPage(QWidget):
         duration = i18n.decimal(bundle.duration)
         self._status.setText(i18n.tr('Сканирование завершено за {seconds} с.',
                                      seconds=duration))
+        if self._inplace_scan:
+            self._inplace_scan = False
+            self._result_progress.setVisible(False)
+            self._result_status.setText(i18n.tr(
+                'Сканирование завершено за {seconds} с.', seconds=duration))
+            self._rescan.setEnabled(True)
         addition_log = (f', {result.addition_entries} в дополнительном'
                         if result.addition else '')
         addition_ui = (i18n.tr(', {count} в дополнительном',
@@ -612,9 +655,18 @@ class ScanPage(QWidget):
         self._deep.setEnabled(True)
         self._stop.setVisible(False)
         self._progress.setVisible(False)
-        self._status.setText(i18n.tr('Ошибка: {message}', message=message))
+        text = i18n.tr('Ошибка: {message}', message=message)
+        self._status.setText(text)
+        inplace = self._inplace_scan
+        if inplace:
+            self._inplace_scan = False
+            self._result_progress.setVisible(False)
+            self._result_status.setText(text)
+            self._rescan.setEnabled(True)
+            self._update_fix_state()
         self._log(f'Ошибка сканирования: {message}')
-        self.show_form()
+        if not inplace:
+            self.show_form()
         QMessageBox.warning(self, i18n.tr('Сканирование не удалось'),
                             i18n.tr('{message}\n\nПодробности — в разделе «Журнал».',
                                     message=message))
@@ -697,7 +749,8 @@ class ScanPage(QWidget):
         return selected
 
     def _update_fix_state(self, *_args) -> None:
-        running = bool(self._fix_worker and self._fix_worker.isRunning())
+        running = bool(self._inplace_scan
+                       or (self._fix_worker and self._fix_worker.isRunning()))
         has_findings = (any(not finding.manual for finding in self._rows)
                         and not self._stale)
         selected = bool(self._selected())
@@ -1011,6 +1064,7 @@ class ScanPage(QWidget):
         self._start.setEnabled(False)
         self._recommend.setEnabled(False)
         self._back.setEnabled(False)
+        self._rescan.setEnabled(False)
         self._result_progress.setVisible(True)
         self._result_status.setText(i18n.tr('Исправление...'))
         self._set_results_hint('')
@@ -1033,6 +1087,7 @@ class ScanPage(QWidget):
     def _on_fixed(self, report, log_path: str) -> None:
         self._start.setEnabled(True)
         self._back.setEnabled(True)
+        self._rescan.setEnabled(True)
         self._result_progress.setVisible(False)
         self._result_status.setText(i18n.tr('Исправление завершено.'))
         text = self._read_fixlog(log_path)
@@ -1113,6 +1168,7 @@ class ScanPage(QWidget):
     def _on_fix_failed(self, message: str) -> None:
         self._start.setEnabled(True)
         self._back.setEnabled(True)
+        self._rescan.setEnabled(True)
         self._result_progress.setVisible(False)
         self._result_status.setText(i18n.tr('Ошибка: {message}', message=message))
         self._log(f'Исправление не выполнено: {message}')

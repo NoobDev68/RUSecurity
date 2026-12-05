@@ -72,6 +72,9 @@ _TRANSLATIONS: Dict[str, str] = {
     'Отметьте то, что нужно исправить, или нажмите «Рекомендовано».':
         'Check what to fix, or click “Recommended”.',
     'Изменить разделы': 'Change sections',
+    'Сканировать снова': 'Scan again',
+    'Запустить сканирование заново с теми же разделами':
+        'Rescan with the same sections',
     'Найдено элементов: 0': 'Found items: 0',
     'Найдено элементов: {count}': 'Found items: {count}',
     'Подозрительных элементов не найдено': 'No suspicious items found',
