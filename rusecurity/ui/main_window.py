@@ -140,6 +140,31 @@ class MainWindow(QMainWindow):
                     return True
         return False
 
+    def closeEvent(self, event) -> None:
+        if self.scan_page.scan_running():
+            answer = QMessageBox.question(
+                self, i18n.tr('Сканирование'),
+                i18n.tr('Идёт сканирование. Остановить его и закрыть программу?'),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            if not self.scan_page.cancel_scan_and_wait():
+                QMessageBox.information(
+                    self, i18n.tr('Сканирование'),
+                    i18n.tr('Сканирование останавливается. Закройте окно '
+                            'через пару секунд.'))
+                event.ignore()
+                return
+        if self.pages_busy():
+            QMessageBox.information(
+                self, i18n.tr('Идёт операция'),
+                i18n.tr('Дождитесь завершения операции, чтобы закрыть программу.'))
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     def _switch_language(self, code: str) -> None:
         if code == i18n.current():
             self._sync_lang_buttons()

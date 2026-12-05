@@ -190,6 +190,13 @@ _TRANSLATIONS: Dict[str, str] = {
     # --- сканирование -----------------------------------------------------
     'Сканирование...': 'Scanning…',
     'Сканирование завершено за {seconds} с.': 'Scan completed in {seconds} s.',
+    'Идёт сканирование. Остановить его и закрыть программу?':
+        'A scan is running. Stop it and close the program?',
+    'Сканирование останавливается. Закройте окно через пару секунд.':
+        'The scan is still stopping. Close the window in a couple of seconds.',
+    'Идёт операция': 'Operation in progress',
+    'Дождитесь завершения операции, чтобы закрыть программу.':
+        'Wait for the operation to finish before closing the program.',
     'Собрано записей: {entries} в основном отчёте{addition} · время: {seconds} с':
         'Records collected: {entries} in the main report{addition} · time: {seconds} s',
     ', {count} в дополнительном': ', {count} in the additional report',

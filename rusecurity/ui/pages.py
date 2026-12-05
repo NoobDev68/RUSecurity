@@ -533,6 +533,17 @@ class ScanPage(QWidget):
         return bool((self._scan_worker and self._scan_worker.isRunning())
                     or (self._fix_worker and self._fix_worker.isRunning()))
 
+    def scan_running(self) -> bool:
+        return bool(self._scan_worker and self._scan_worker.isRunning())
+
+    def cancel_scan_and_wait(self, timeout_ms: int = 10000) -> bool:
+        """Остановить скан и дождаться потока перед закрытием окна."""
+        worker = self._scan_worker
+        if worker is None or not worker.isRunning():
+            return True
+        worker.cancel()
+        return worker.wait(timeout_ms)
+
     def _on_progress(self, message: str) -> None:
         text = i18n.tr(message)
         self._status.setText(text)
