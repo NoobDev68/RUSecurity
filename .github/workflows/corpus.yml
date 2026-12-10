@@ -1,0 +1,48 @@
+name: corpus
+
+# Оценка детекции на приватном корпусе. Корпус в репозитории не хранится:
+# workflow скачивает ZIP-архив с парами FRST/fixlist по URL и токену.
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_url:
+        description: 'URL ZIP-архива с корпусом (парами FRST/fixlist)'
+        required: true
+      pairs_path:
+        description: 'Путь к каталогу pairs после распаковки'
+        required: false
+        default: 'corpus/pairs'
+      limit:
+        description: 'Сколько пар обработать'
+        required: false
+        default: '100'
+
+jobs:
+  corpus:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Download corpus
+        shell: pwsh
+        env:
+          CORPUS_TOKEN: ${{ secrets.CORPUS_TOKEN }}
+        run: |
+          if (-not $env:CORPUS_TOKEN) {
+            throw 'Не задан секрет CORPUS_TOKEN'
+          }
+          Invoke-WebRequest -Uri '${{ inputs.artifact_url }}' -OutFile corpus.zip `
+            -Headers @{ Authorization = "Bearer $env:CORPUS_TOKEN" }
+          Expand-Archive corpus.zip -DestinationPath corpus -Force
+      - name: Corpus metrics
+        shell: pwsh
+        run: |
+          python compare_all.py --pairs '${{ inputs.pairs_path }}' `
+            --limit ${{ inputs.limit }} --json corpus-report.json --verbose
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: corpus-report
+          path: corpus-report.json
