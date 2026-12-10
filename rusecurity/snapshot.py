@@ -15,6 +15,11 @@ def key(finding) -> str:
     return ' '.join(text.split())
 
 
+def available(reports_dir: Path) -> bool:
+    """Есть ли снимок прошлого сканирования."""
+    return (Path(reports_dir) / NAME).is_file()
+
+
 def load(reports_dir: Path) -> Set[str]:
     path = Path(reports_dir) / NAME
     try:

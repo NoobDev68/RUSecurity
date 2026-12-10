@@ -33,3 +33,8 @@ def test_diff_new_and_vanished(tmp_path):
 
 def test_missing_snapshot_is_empty(tmp_path):
     assert snapshot.load(tmp_path) == set()
+
+def test_available_flag(tmp_path):
+    assert snapshot.available(tmp_path) is False
+    snapshot.save(tmp_path, [])
+    assert snapshot.available(tmp_path) is True

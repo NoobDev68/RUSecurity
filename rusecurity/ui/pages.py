@@ -7,7 +7,7 @@ import re
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from PySide6.QtCore import Qt, QProcess, QUrl
 from PySide6.QtGui import QDesktopServices, QTextCursor
@@ -86,6 +86,7 @@ class ScanPage(QWidget):
         self._inplace_scan = False
         self._new_count = 0
         self._gone_count = 0
+        self._new_keys: Set[str] = set()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -290,10 +291,16 @@ class ScanPage(QWidget):
         self._category = QComboBox()
         self._category.addItem(i18n.tr('Все категории'), None)
         self._category.currentIndexChanged.connect(self._apply_filter)
+        self._only_new = QCheckBox('Только новые')
+        self._only_new.setToolTip(i18n.tr(
+            'Показать только находки, которых не было в прошлом скане'))
+        self._only_new.setEnabled(False)
+        self._only_new.toggled.connect(self._apply_filter)
         self._filter_info = QLabel('')
         self._filter_info.setObjectName('Muted')
         filters.addWidget(self._search)
         filters.addWidget(self._category)
+        filters.addWidget(self._only_new)
         filters.addWidget(self._filter_info)
         filters.addStretch(1)
         self._excluded_manage = QPushButton('Исключения…')
@@ -580,11 +587,19 @@ class ScanPage(QWidget):
         self._recommended = dict(bundle.analysis.directives)
         self._stale = False
         reports = config.reports_dir(config.load())
+        had_previous = snapshot.available(reports)
         previous = snapshot.load(reports)
-        new_items, vanished = snapshot.diff(previous, self._all_findings)
         snapshot.save(reports, self._all_findings)
+        if had_previous:
+            new_items, vanished = snapshot.diff(previous, self._all_findings)
+        else:
+            new_items, vanished = [], 0
         self._new_count = len(new_items)
         self._gone_count = vanished
+        self._new_keys = {snapshot.key(finding) for finding in new_items}
+        self._only_new.setEnabled(bool(self._new_keys))
+        if not self._new_keys:
+            self._only_new.setChecked(False)
         self._log(f'С прошлого скана: новых — {len(new_items)}, '
                   f'устранено — {vanished}')
         self._summary.setText(i18n.tr(
@@ -745,6 +760,7 @@ class ScanPage(QWidget):
     def _apply_filter(self, *_args) -> None:
         query = self._search.text().strip().casefold()
         category = self._category.currentData()
+        only_new = self._only_new.isChecked()
         shown = 0
         for row, finding in enumerate(self._rows):
             haystack = ' '.join((
@@ -752,12 +768,14 @@ class ScanPage(QWidget):
                 finding.kind_label, i18n.tr(finding.kind_label),
                 finding.note, finding.fix)).casefold()
             visible = ((not query or query in haystack)
-                       and (category is None or finding.category == category))
+                       and (category is None or finding.category == category)
+                       and (not only_new
+                            or snapshot.key(finding) in self._new_keys))
             self._table.setRowHidden(row, not visible)
             if visible:
                 shown += 1
         self._no_matches.setVisible(bool(self._rows) and shown == 0)
-        if query or category is not None:
+        if query or category is not None or only_new:
             self._filter_info.setText(i18n.tr(
                 'Показано: {shown} из {total}', shown=shown, total=len(self._rows)))
         else:

@@ -201,6 +201,9 @@ _TRANSLATIONS: Dict[str, str] = {
         'Records collected: {entries} in the main report{addition} · time: {seconds} s',
     ' · новых: {new} · устранено: {gone}':
         ' · new: {new} · resolved: {gone}',
+    'Только новые': 'Only new',
+    'Показать только находки, которых не было в прошлом скане':
+        'Show only findings that were absent in the previous scan',
     ', {count} в дополнительном': ', {count} in the additional report',
     'Ошибка: {message}': 'Error: {message}',
     'Сканирование не удалось': 'Scan failed',
