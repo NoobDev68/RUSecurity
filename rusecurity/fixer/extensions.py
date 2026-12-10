@@ -65,7 +65,7 @@ def _remove_mac(data: dict, ext_id: str) -> None:
     macs.pop(f'extensions.settings.{ext_id}', None)
 
 
-def apply(browser: str, path: str, on_backup: Callable[[Path], None]) -> Tuple[str, str]:
+def apply(browser: str, path: str, on_backup: Callable[[Path], bool]) -> Tuple[str, str]:
     """Найти и удалить запись расширения. Возвращает статус и пояснение."""
     target = Path(os.path.expandvars(path))
     matches: List[Tuple[Path, List[str], bool]] = []
@@ -98,7 +98,8 @@ def apply(browser: str, path: str, on_backup: Callable[[Path], None]) -> Tuple[s
         protected_ids += [ext_id for ext_id in ids if ext_id in secure_settings]
         if not safe_ids:
             continue
-        on_backup(prefs_path)
+        if not on_backup(prefs_path):
+            return 'failed', 'копия профиля не сохранена — настройки не изменены'
         settings = _settings(prefs)
         for ext_id in safe_ids:
             settings.pop(ext_id, None)

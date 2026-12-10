@@ -6,7 +6,11 @@ import json
 import subprocess
 from typing import List, Optional
 
-_PS = ['powershell', '-NoProfile', '-NonInteractive', '-Command']
+from .. import winapi
+
+_PS = [winapi.system_tool('powershell.exe'), '-NoProfile', '-NonInteractive',
+       '-Command']
+_LOG_NAMES = ('Application', 'System')
 
 
 def _decode(raw: bytes) -> str:
@@ -55,6 +59,9 @@ def restore_points() -> List[str]:
 
 
 def _event_lines(log_name: str, title: str, days: int = 7, limit: int = 6) -> List[str]:
+    # Значения подставляются в текст PowerShell-скрипта: только известные журналы.
+    if log_name not in _LOG_NAMES or days <= 0 or limit <= 0:
+        return []
     script = ("$ErrorActionPreference='SilentlyContinue'; "
               f"Get-WinEvent -FilterHashtable @{{LogName='{log_name}'; Level=2; "
               f"StartTime=(Get-Date).AddDays(-{days})}} -MaxEvents {limit} "

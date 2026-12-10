@@ -16,6 +16,12 @@ from typing import Dict, List, Optional, Tuple
 
 IS_WINDOWS = os.name == 'nt'
 
+
+def system_tool(name: str) -> str:
+    """Абсолютный путь системной утилиты: поиска по PATH не будет."""
+    return os.path.join(os.environ.get('SystemRoot', r'C:\Windows'),
+                        'System32', name)
+
 if IS_WINDOWS:
     kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
     version_dll = ctypes.WinDLL('version', use_last_error=True)
@@ -688,6 +694,37 @@ def terminate_process(pid: int) -> bool:
         kernel32.CloseHandle(handle)
 
 
+def terminate_process_checked(pid: int, expected_path: str) -> str:
+    """Завершить процесс, только если его образ совпадает с ожидаемым.
+
+    Путь читается и процесс завершается на одном handle — окна TOCTOU нет.
+    Пустая строка означает успех, иначе возвращается причина отказа.
+    """
+    if not IS_WINDOWS:
+        return 'Windows API недоступна'
+    if pid <= 4:
+        return 'системный процесс'
+    handle = kernel32.OpenProcess(
+        _PROCESS_TERMINATE | _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return 'процесс уже завершён'
+    try:
+        size = wintypes.DWORD(32768)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, buffer,
+                                                   ctypes.byref(size)):
+            return 'не удалось прочитать путь процесса'
+        actual = os.path.normcase(os.path.abspath(buffer.value))
+        expected = os.path.normcase(os.path.abspath(str(expected_path)))
+        if actual != expected:
+            return 'PID уже занят другим процессом'
+        if not kernel32.TerminateProcess(handle, 1):
+            return 'процесс не завершён'
+        return ''
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 # ---------------------------------------------------------------------------
 # Пользователи и известные папки
 # ---------------------------------------------------------------------------
@@ -776,6 +813,8 @@ _OWNER_SECURITY_INFORMATION = 1
 _DACL_SECURITY_INFORMATION = 4
 _KEY_WRITE_OWNER = 0x00080000
 _KEY_WRITE_DAC = 0x00040000
+_READ_CONTROL = 0x00020000
+_KEY_ALL_ACCESS = 0x000F003F
 _TOKEN_ADJUST_PRIVILEGES = 0x0020
 _TOKEN_QUERY = 0x0008
 _SE_PRIVILEGE_ENABLED = 0x00000002
@@ -784,7 +823,6 @@ _GRANT_ACCESS = 1
 _TRUSTEE_IS_SID = 0
 _TRUSTEE_IS_USER = 1
 _TRUSTEE_IS_WELL_KNOWN_GROUP = 5
-_GENERIC_ALL = 0x10000000
 _SE_FILE_OBJECT = 1
 _FILE_WRITE_DATA = 0x0002
 
@@ -827,6 +865,21 @@ class _EXPLICIT_ACCESS_W(ctypes.Structure):
 
 def _advapi() -> ctypes.WinDLL:
     advapi32 = ctypes.WinDLL('advapi32', use_last_error=True)
+    advapi32.RegGetKeySecurity.restype = wintypes.DWORD
+    advapi32.RegGetKeySecurity.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD)]
+    advapi32.RegSetKeySecurity.restype = wintypes.DWORD
+    advapi32.RegSetKeySecurity.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p]
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.restype = wintypes.BOOL
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+        ctypes.POINTER(wintypes.LPWSTR), ctypes.POINTER(wintypes.DWORD)]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.DWORD)]
     advapi32.SetSecurityInfo.restype = wintypes.DWORD
     advapi32.SetSecurityInfo.argtypes = [
         wintypes.HANDLE, ctypes.c_int, wintypes.DWORD, ctypes.c_void_p,
@@ -989,7 +1042,7 @@ def take_registry_ownership(hive: int, subkey: str) -> bool:
         finally:
             winreg.CloseKey(key)
     entry = _EXPLICIT_ACCESS_W()
-    entry.grfAccessPermissions = _GENERIC_ALL
+    entry.grfAccessPermissions = _KEY_ALL_ACCESS
     entry.grfAccessMode = _GRANT_ACCESS
     entry.grfInheritance = 0
     entry.Trustee.pMultipleTrustee = None
@@ -1013,3 +1066,60 @@ def take_registry_ownership(hive: int, subkey: str) -> bool:
         return True
     finally:
         winreg.CloseKey(key)
+
+
+def registry_dacl(hive: int, subkey: str) -> str:
+    """DACL ключа в виде SDDL; пустая строка, если прочитать не удалось."""
+    if not IS_WINDOWS:
+        return ''
+    try:
+        key = winreg.OpenKey(hive, subkey, 0, _READ_CONTROL | winreg.KEY_READ)
+    except OSError:
+        return ''
+    try:
+        advapi32 = _advapi()
+        size = wintypes.DWORD(0)
+        advapi32.RegGetKeySecurity(key.handle, _DACL_SECURITY_INFORMATION,
+                                   None, ctypes.byref(size))
+        if not size.value:
+            return ''
+        descriptor = ctypes.create_string_buffer(size.value)
+        if advapi32.RegGetKeySecurity(key.handle, _DACL_SECURITY_INFORMATION,
+                                      descriptor, ctypes.byref(size)) != 0:
+            return ''
+        text = wintypes.LPWSTR()
+        length = wintypes.DWORD(0)
+        if not advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                ctypes.byref(descriptor), 1, _DACL_SECURITY_INFORMATION,
+                ctypes.byref(text), ctypes.byref(length)):
+            return ''
+        try:
+            return text.value or ''
+        finally:
+            kernel32.LocalFree(text)
+    finally:
+        winreg.CloseKey(key)
+
+
+def apply_registry_dacl(hive: int, subkey: str, sddl: str) -> bool:
+    """Вернуть ключу сохранённую DACL; False — не удалось."""
+    if not IS_WINDOWS or not sddl:
+        return False
+    advapi32 = _advapi()
+    descriptor = ctypes.c_void_p()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, 1, ctypes.byref(descriptor), None):
+        return False
+    try:
+        try:
+            key = winreg.OpenKey(hive, subkey, 0,
+                                 _KEY_WRITE_DAC | _READ_CONTROL | winreg.KEY_READ)
+        except OSError:
+            return False
+        try:
+            return advapi32.RegSetKeySecurity(
+                key.handle, _DACL_SECURITY_INFORMATION, descriptor) == 0
+        finally:
+            winreg.CloseKey(key)
+    finally:
+        kernel32.LocalFree(descriptor)

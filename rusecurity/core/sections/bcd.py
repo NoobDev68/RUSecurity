@@ -5,6 +5,8 @@ from __future__ import annotations
 import subprocess
 from typing import List
 
+from .. import winapi
+
 _output: List[str] = []
 _loaded = False
 
@@ -15,7 +17,8 @@ def _bcdedit() -> List[str]:
         return _output
     _loaded = True
     try:
-        completed = subprocess.run(['bcdedit', '/enum', 'all'], capture_output=True,
+        completed = subprocess.run([winapi.system_tool('bcdedit.exe'),
+                                    '/enum', 'all'], capture_output=True,
                                    timeout=60, creationflags=0x08000000)
     except (OSError, subprocess.SubprocessError):
         _output = []

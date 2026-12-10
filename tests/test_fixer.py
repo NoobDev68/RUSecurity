@@ -89,7 +89,8 @@ def test_schedule_reboot_command(monkeypatch):
     monkeypatch.setattr(execute, '_run',
                         lambda command, timeout=60: calls.append(command) or Result())
     assert execute.schedule_reboot(45) is True
-    assert calls[0][:4] == ['shutdown', '/r', '/t', '45']
+    assert calls[0][1:] == ['/r', '/t', '45', '/c', 'RUSecurity']
+    assert calls[0][0].lower().endswith(r'system32\shutdown.exe')
 
 
 def test_parse_files_shortcuts_ads():
@@ -354,8 +355,14 @@ def test_close_processes_only_for_deleted_files(tmp_path, monkeypatch):
     monkeypatch.setattr(winapi, 'list_processes', lambda: processes)
     monkeypatch.setattr(winapi, 'process_image_path', lambda pid: images.get(pid, ''))
     terminated = []
-    monkeypatch.setattr(winapi, 'terminate_process',
-                        lambda pid: terminated.append(pid) or True)
+
+    def fake_terminate(pid, expected):
+        if pid == 100:
+            terminated.append(pid)
+            return ''
+        return 'PID уже занят другим процессом'
+
+    monkeypatch.setattr(winapi, 'terminate_process_checked', fake_terminate)
 
     fixer = Fixer(tmp_path / 'backups', tmp_path / 'fixlog.txt',
                   create_restore_point=False)
@@ -390,3 +397,200 @@ def test_cli_apply_runs_fixer(tmp_path, monkeypatch):
         assert not victim.exists()
     finally:
         _drop_test_key(subkey)
+
+# --- бэкап обязателен: без него объект не трогаем -------------------------
+
+def test_reg_key_kept_when_backup_fails(tmp_path, monkeypatch):
+    subkey = _make_test_key()
+    try:
+        monkeypatch.setattr(registry, 'export_key',
+                            lambda notation, target: (False, 'export failed'))
+        fixer = Fixer(tmp_path / 'backups', tmp_path / 'log.txt',
+                      create_restore_point=False)
+        report = fixer.run(r'RegKey: HKCU\Software\RusecurityScanTest')
+        assert report.outcomes[0].status == 'failed'
+        assert registry.exists(r'HKCU\Software\RusecurityScanTest')
+    finally:
+        _drop_test_key(subkey)
+
+
+def test_reg_value_kept_when_backup_fails(tmp_path, monkeypatch):
+    subkey = _make_test_key()
+    try:
+        monkeypatch.setattr(registry, 'export_key',
+                            lambda notation, target: (False, 'export failed'))
+        fixer = Fixer(tmp_path / 'backups', tmp_path / 'log.txt',
+                      create_restore_point=False)
+        report = fixer.run(r'HKCU\...\RusecurityScanTest: [TestValue] payload')
+        assert report.outcomes[0].status == 'failed'
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey)
+        try:
+            assert winreg.QueryValueEx(key, 'TestValue')[0] == 'payload'
+        finally:
+            winreg.CloseKey(key)
+    finally:
+        _drop_test_key(subkey)
+
+
+def test_file_kept_when_quarantine_fails(tmp_path, monkeypatch):
+    victim = tmp_path / 'dropper.exe'
+    victim.write_bytes(b'MZ')
+    fixer = Fixer(tmp_path / 'backups', tmp_path / 'log.txt',
+                  create_restore_point=False)
+    monkeypatch.setattr(fixer, '_quarantine', lambda source: False)
+    report = fixer.run(str(victim))
+    assert report.outcomes[0].status == 'failed'
+    assert victim.exists()
+
+
+def test_backup_target_never_overwrites(tmp_path):
+    from rusecurity.fixer import execute
+
+    fixer = execute.Fixer(tmp_path / 'backups', tmp_path / 'log.txt')
+    source = tmp_path / 'a.txt'
+    source.write_text('x', encoding='utf-8')
+    first = fixer._backup_target(source)
+    first.parent.mkdir(parents=True, exist_ok=True)
+    first.write_text('old', encoding='utf-8')
+    second = fixer._backup_target(source)
+    assert second != first
+    assert second.name == 'a_1.txt'
+
+
+def test_registry_dacl_roundtrip():
+    from rusecurity.core import winapi
+
+    subkey = r'Software\RusecurityScanAcl'
+    winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_WRITE)
+    try:
+        sddl = winapi.registry_dacl(winreg.HKEY_CURRENT_USER, subkey)
+        assert sddl.startswith('D:')
+        assert winapi.apply_registry_dacl(winreg.HKEY_CURRENT_USER, subkey, sddl)
+    finally:
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, subkey)
+        except OSError:
+            pass
+
+
+def test_dacl_restored_when_delete_after_ownership_fails(tmp_path, monkeypatch):
+    from rusecurity.core import winapi
+    from rusecurity.fixer import execute
+
+    fixer = execute.Fixer(tmp_path / 'backups', tmp_path / 'log.txt')
+    applied = []
+    monkeypatch.setattr(registry, 'delete_key', lambda notation: (_ for _ in ())
+                        .throw(PermissionError('denied')))
+    monkeypatch.setattr(winapi, 'take_registry_ownership', lambda *args: True)
+    monkeypatch.setattr(fixer, '_backup_registry_dacl', lambda notation: 'D:OLD')
+    monkeypatch.setattr(winapi, 'apply_registry_dacl',
+                        lambda *args: applied.append(args) or True)
+    status, _detail = fixer._delete_registry_key(r'HKCU\Software\RusecurityScanTest')
+    assert status == 'failed'
+    assert applied
+
+
+def test_extension_folder_kept_when_quarantine_fails(tmp_path, monkeypatch):
+    from rusecurity.fixer import execute, extensions
+
+    folder = tmp_path / 'extension'
+    folder.mkdir()
+    fixer = execute.Fixer(tmp_path / 'backups', tmp_path / 'log.txt')
+    monkeypatch.setattr(extensions, 'apply', lambda *args: ('done', 'ok'))
+    monkeypatch.setattr(extensions, 'folder', lambda path: folder)
+    monkeypatch.setattr(fixer, '_quarantine', lambda source: False)
+    outcome = fixer._do_extension(act.Action(
+        kind=act.EXTENSION, raw='CHR Extension: x', path=str(folder),
+        browser='CHR'))
+    assert outcome.status == 'done'
+    assert 'не удалена' in outcome.detail
+    assert folder.exists()
+
+def test_extension_folder_not_touched_when_backup_failed(tmp_path, monkeypatch):
+    from rusecurity.fixer import execute, extensions
+
+    folder = tmp_path / 'extension'
+    folder.mkdir()
+    fixer = execute.Fixer(tmp_path / 'backups', tmp_path / 'log.txt')
+    monkeypatch.setattr(extensions, 'apply',
+                        lambda *args: ('failed', 'копия профиля не сохранена'))
+    monkeypatch.setattr(extensions, 'folder', lambda path: folder)
+    quarantined = []
+    monkeypatch.setattr(fixer, '_quarantine',
+                        lambda source: quarantined.append(source) or True)
+    outcome = fixer._do_extension(act.Action(
+        kind=act.EXTENSION, raw='CHR Extension: x', path=str(folder),
+        browser='CHR'))
+    assert outcome.status == 'failed'
+    assert quarantined == []
+    assert folder.exists()
+
+
+def test_reg_sd_entry_restores_dacl(tmp_path):
+    import json
+
+    from rusecurity.core import winapi
+    from rusecurity.fixer import restore
+
+    subkey = r'Software\RusecurityScanSdRestore'
+    winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_WRITE)
+    try:
+        sddl = winapi.registry_dacl(winreg.HKEY_CURRENT_USER, subkey)
+        backup = tmp_path / 'Backups' / '20260101_160000'
+        stored = backup / 'reg_sd' / 'key.sddl'
+        stored.parent.mkdir(parents=True)
+        stored.write_text(sddl, encoding='utf-8')
+        (backup / 'manifest.json').write_text(json.dumps({
+            'created': '2026-01-01 16:00:00',
+            'items': [{'id': 1, 'kind': 'reg_sd',
+                       'original': r'HKCU\Software\RusecurityScanSdRestore',
+                       'stored': 'reg_sd/key.sddl'}],
+        }), encoding='utf-8')
+        entries = restore.load_entries(tmp_path)
+        assert entries and entries[0].kind == 'reg_sd'
+        _entry, status = restore.restore_entry(entries[0])
+        assert status == 'done'
+    finally:
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, subkey)
+        except OSError:
+            pass
+
+def test_ads_backed_up_and_restored(tmp_path):
+    import json
+    import os
+
+    from rusecurity.fixer import restore
+
+    victim = tmp_path / 'file.txt'
+    victim.write_text('x', encoding='utf-8')
+    stream_path = f'{victim}:probe'
+    with open(stream_path, 'wb') as handle:
+        handle.write(b'ads-data')
+    fixer = Fixer(tmp_path / 'Backups' / 'run1', tmp_path / 'log.txt',
+                  create_restore_point=False)
+    report = fixer.run(f'AlternateDataStreams: {victim}:probe [10]')
+    assert report.outcomes[0].status == 'done'
+    assert not os.path.exists(stream_path)
+    manifest = tmp_path / 'Backups' / 'run1' / 'manifest.json'
+    data = json.loads(manifest.read_text(encoding='utf-8'))
+    assert [item['kind'] for item in data['items']] == ['ads']
+    entries = restore.load_entries(tmp_path)
+    assert entries and entries[0].kind == 'ads'
+    _entry, status = restore.restore_entry(entries[0])
+    assert status == 'done'
+    assert open(stream_path, 'rb').read() == b'ads-data'
+
+
+def test_ads_kept_when_backup_fails(tmp_path, monkeypatch):
+    victim = tmp_path / 'file.txt'
+    victim.write_text('x', encoding='utf-8')
+    stream_path = f'{victim}:probe'
+    with open(stream_path, 'wb') as handle:
+        handle.write(b'ads-data')
+    fixer = Fixer(tmp_path / 'backups', tmp_path / 'log.txt',
+                  create_restore_point=False)
+    monkeypatch.setattr(fixer, '_backup_ads', lambda path, stream: False)
+    report = fixer.run(f'AlternateDataStreams: {victim}:probe [10]')
+    assert report.outcomes[0].status == 'failed'
+    assert open(stream_path, 'rb').read() == b'ads-data'

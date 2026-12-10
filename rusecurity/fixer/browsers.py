@@ -155,7 +155,7 @@ def _profiles(prefix: str, target: str) -> List[Path]:
 
 
 def apply(prefix: str, setting: str, target: str, url: str,
-          on_backup: Callable[[Path], None]) -> Tuple[str, str]:
+          on_backup: Callable[[Path], bool]) -> Tuple[str, str]:
     """Применить исправление. Возвращает статус и пояснение для журнала."""
     closed = close(prefix)
     folders = _profiles(prefix, target)
@@ -173,7 +173,8 @@ def apply(prefix: str, setting: str, target: str, url: str,
             path = folder / name
             if not path.is_file():
                 continue
-            on_backup(path)
+            if not on_backup(path):
+                return 'failed', f'копия профиля не сохранена: {path.name}'
             if _fix_file(prefix, path, setting):
                 changed += 1
     if not changed:

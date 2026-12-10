@@ -1141,8 +1141,8 @@ def _network_settings() -> List[DeepItem]:
     result.extend(_static_dns())
     try:
         completed = subprocess.run(
-            ['netsh', 'winhttp', 'show', 'proxy'], capture_output=True,
-            timeout=30, creationflags=0x08000000)
+            [winapi.system_tool('netsh.exe'), 'winhttp', 'show', 'proxy'],
+            capture_output=True, timeout=30, creationflags=0x08000000)
         raw = completed.stdout or b''
         decoded = [raw.decode(encoding, errors='replace')
                    for encoding in ('utf-8', 'cp866')]
@@ -1245,8 +1245,8 @@ def _powershell_json(script: str, timeout: int = 90):
     """Вывод PowerShell-скрипта, разобранный как JSON (None при ошибке)."""
     try:
         completed = subprocess.run(
-            ['powershell', '-NoProfile', '-NonInteractive', '-Command',
-             _PS_UTF8 + script],
+            [winapi.system_tool('powershell.exe'), '-NoProfile',
+             '-NonInteractive', '-Command', _PS_UTF8 + script],
             capture_output=True, timeout=timeout, creationflags=0x08000000)
     except (OSError, subprocess.SubprocessError):
         return None

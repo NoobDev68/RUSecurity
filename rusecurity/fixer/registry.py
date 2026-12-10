@@ -162,7 +162,11 @@ def _delete_tree(hive, subkey: str) -> None:
 
 
 def delete_key(notation: str) -> str:
-    """Удалить ключ со всем содержимым; вернуть done / not_found."""
+    """Удалить ключ со всем содержимым; вернуть done / not_found.
+
+    Отказ доступа не перехватывается: снятие защиты и откат прав делает
+    вызывающий код, чтобы не оставить ключ с изменённым DACL.
+    """
     hive_name, subkey = split_notation(notation)
     hive = _HIVES.get(hive_name)
     if hive is None:
@@ -172,12 +176,31 @@ def delete_key(notation: str) -> str:
         return 'done'
     except FileNotFoundError:
         return 'not_found'
+
+
+def hive(notation: str):
+    """Корень реестра по нотации вида ``HKCU\\Software\\...``."""
+    hive_name, _subkey = split_notation(notation)
+    root = _HIVES.get(hive_name)
+    if root is None:
+        raise ValueError(f'неизвестная ветвь реестра: {notation}')
+    return root
+
+
+def missing(notation: str) -> bool:
+    """Ключа действительно нет (в отличие от «нет доступа»)."""
+    hive_name, subkey = split_notation(notation)
+    root = _HIVES.get(hive_name)
+    if root is None:
+        return False
+    try:
+        key = winreg.OpenKey(root, subkey, 0, winreg.KEY_READ | _VIEW_64)
+    except FileNotFoundError:
+        return True
     except OSError:
-        # Защищённые ключи (TrustedInstaller/System): снимаем защиту и повторяем.
-        if winapi.take_registry_ownership(hive, subkey):
-            _delete_tree(hive, subkey)
-            return 'done'
-        raise
+        return False
+    winreg.CloseKey(key)
+    return False
 
 
 _REG_TYPES = {
@@ -217,7 +240,8 @@ def export_key(notation: str, target: str) -> Tuple[bool, str]:
     if hive_name not in ('HKLM', 'HKCU', 'HKU', 'HKCR'):
         return False, f'экспорт ветви {hive_name} не поддерживается'
     os.makedirs(os.path.dirname(target) or '.', exist_ok=True)
-    command = ['reg', 'export', f'{hive_name}\\{subkey}', target, '/y']
+    command = [winapi.system_tool('reg.exe'), 'export',
+               f'{hive_name}\\{subkey}', target, '/y']
     try:
         completed = subprocess.run(command, capture_output=True, timeout=60,
                                    creationflags=0x08000000)

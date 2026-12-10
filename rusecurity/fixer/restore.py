@@ -10,6 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
+from ..core import winapi
+
 
 @dataclass
 class QuarantineEntry:
@@ -114,7 +116,8 @@ def _restore_registry(entry: QuarantineEntry) -> str:
     if not entry.stored.is_file():
         return 'missing'
     try:
-        completed = subprocess.run(['reg', 'import', str(entry.stored)],
+        completed = subprocess.run([winapi.system_tool('reg.exe'), 'import',
+                                    str(entry.stored)],
                                    capture_output=True, timeout=120,
                                    creationflags=0x08000000)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -123,6 +126,21 @@ def _restore_registry(entry: QuarantineEntry) -> str:
         text = completed.stderr.decode('cp866', errors='replace').strip()
         return f'failed: {text or "reg import"}'
     return 'done'
+
+
+def _restore_ads(entry: QuarantineEntry) -> str:
+    """Вернуть содержимое удалённого потока NTFS."""
+    if not entry.stored.is_file():
+        return 'missing'
+    try:
+        data = entry.stored.read_bytes()
+        target = Path(entry.original)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(str(target), 'wb') as handle:
+            handle.write(data)
+        return 'done'
+    except OSError as exc:
+        return f'failed: {exc}'
 
 
 def _restore_file(entry: QuarantineEntry) -> str:
@@ -172,12 +190,31 @@ def _restore_hosts(entry: QuarantineEntry) -> str:
         return f'failed: {exc}'
 
 
+def _restore_reg_sd(entry: QuarantineEntry) -> str:
+    """Вернуть ключу исходные права (DACL), сохранённые перед снятием защиты."""
+    if not entry.stored.is_file():
+        return 'missing'
+    from . import registry
+
+    try:
+        root = registry.hive(entry.original)
+    except ValueError:
+        return 'failed: не разобрать путь'
+    _hive_name, subkey = registry.split_notation(entry.original)
+    if not registry.exists(entry.original):
+        return 'missing'
+    sddl = entry.stored.read_text(encoding='utf-8', errors='replace').strip()
+    if winapi.apply_registry_dacl(root, subkey, sddl):
+        return 'done'
+    return 'failed: права не восстановлены'
+
+
 def _restore_task(entry: QuarantineEntry) -> str:
     if not entry.stored.is_file():
         return 'missing'
     try:
         completed = subprocess.run(
-            ['schtasks', '/Create', '/TN', entry.original,
+            [winapi.system_tool('schtasks.exe'), '/Create', '/TN', entry.original,
              '/XML', str(entry.stored), '/F'],
             capture_output=True, timeout=120, creationflags=0x08000000)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -193,6 +230,10 @@ def restore_entry(entry: QuarantineEntry) -> Tuple[QuarantineEntry, str]:
         status = _restore_new_value(entry)
     elif entry.kind == 'reg':
         status = _restore_registry(entry)
+    elif entry.kind == 'reg_sd':
+        status = _restore_reg_sd(entry)
+    elif entry.kind == 'ads':
+        status = _restore_ads(entry)
     elif entry.kind == 'hosts':
         status = _restore_hosts(entry)
     elif entry.kind == 'task':

@@ -76,18 +76,11 @@ def _run(command: List[str], timeout: int = 60) -> subprocess.CompletedProcess:
 def schedule_reboot(delay: int = 30) -> bool:
     """Запланировать перезагрузку Windows с предупреждением за delay секунд."""
     try:
-        completed = _run(['shutdown', '/r', '/t', str(delay), '/c', 'RUSecurity'],
-                         timeout=30)
+        completed = _run([winapi.system_tool('shutdown.exe'), '/r', '/t',
+                          str(delay), '/c', 'RUSecurity'], timeout=30)
     except (OSError, subprocess.SubprocessError):
         return False
     return completed.returncode == 0
-
-
-def _schedule_delete(path: str) -> bool:
-    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-    kernel32.MoveFileExW.restype = wintypes.BOOL
-    kernel32.MoveFileExW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
-    return bool(kernel32.MoveFileExW(path, None, 0x4))
 
 
 def _delete_ads(path: str, stream: str) -> bool:
@@ -116,7 +109,6 @@ class Fixer:
         self._firewall_reloaded = False
         self._restore_point_done = False
         self._restore_message = ''
-        self._pending_reboot = False
         self._manifest: List[dict] = []
         self._edited_files: set = set()
         self._log_lines: List[str] = []
@@ -140,14 +132,15 @@ class Fixer:
             self._log(outcome)
             if self.progress:
                 self.progress(action.raw, outcome.status, outcome.detail)
-        report.reboot_required = (self._pending_reboot or
-                                  any(a.kind in (act.SERVICE, act.REBOOT) for a in parsed))
+        report.reboot_required = any(
+            a.kind in (act.SERVICE, act.REBOOT) for a in parsed)
         if self.dry_run:
             return report
         self._write_manifest()
         if report.reboot_required and self.allow_reboot:
             self._log_line('[reboot] перезагрузка через 30 секунд')
-            _run(['shutdown', '/r', '/t', '30', '/c', 'RUSecurity'], timeout=20)
+            _run([winapi.system_tool('shutdown.exe'), '/r', '/t', '30',
+                  '/c', 'RUSecurity'], timeout=20)
         report.log_path = self._write_log(report)
         return report
 
@@ -172,7 +165,9 @@ class Fixer:
     def _do_reg_value(self, action: act.Action) -> Outcome:
         if self.dry_run:
             return Outcome(action, 'planned', 'удалить значение')
-        self._backup_registry_value(action.path)
+        if not self._backup_registry_value(action.path) and not registry.missing(action.path):
+            return Outcome(action, 'failed',
+                           'копия ветки не сохранена — значение не удалено')
         status = registry.delete_value(action.path, action.name)
         return Outcome(action, status, f'значение [{action.name}]')
 
@@ -181,13 +176,20 @@ class Fixer:
             return Outcome(action, 'planned', 'удалить ключ')
         if not registry.exists(action.path):
             return Outcome(action, 'not_found', action.path)
-        self._backup_registry(action.path)
-        status = registry.delete_key(action.path)
-        return Outcome(action, status, action.path)
+        if not self._backup_registry(action.path):
+            return Outcome(action, 'failed',
+                           'копия ветки не сохранена — ключ не удалён')
+        status, detail = self._delete_registry_key(action.path)
+        return Outcome(action, status, detail or action.path)
 
     def _do_reg_set(self, action: act.Action) -> Outcome:
         if self.dry_run:
             return Outcome(action, 'planned', 'восстановить значение')
+        # Для нового ключа экспортировать нечего: откат удалит созданное значение.
+        if (not self._backup_registry_value(action.path)
+                and not registry.missing(action.path)):
+            return Outcome(action, 'failed',
+                           'копия ветки не сохранена — значение не изменено')
         # Значение до исправления может отсутствовать, поэтому для отката
         # запоминаем само значение: при возврате его нужно удалить.
         self._manifest.append({
@@ -195,7 +197,6 @@ class Fixer:
             'original': f'{action.path}\\{action.name}',
             'stored': '',
         })
-        self._backup_registry_value(action.path)
         status = registry.set_value(action.path, action.name, action.reg_type, action.value)
         return Outcome(action, status, f'{action.name}={action.value}')
 
@@ -203,22 +204,16 @@ class Fixer:
         name = action.name
         if self.dry_run:
             return Outcome(action, 'planned', 'удалить службу')
-        self._backup_registry(f'HKLM\\SYSTEM\\CurrentControlSet\\Services\\{name}')
-        _run(['sc', 'stop', name], timeout=30)
-        time.sleep(1.5)
         service_key = f'HKLM\\SYSTEM\\CurrentControlSet\\Services\\{name}'
-        try:
-            status = registry.delete_key(service_key)
-        except OSError as exc:
-            try:
-                if winapi.take_registry_ownership(
-                        winapi.HKLM, f'SYSTEM\\CurrentControlSet\\Services\\{name}'):
-                    status = registry.delete_key(service_key)
-                else:
-                    raise exc
-            except OSError:
-                return Outcome(action, 'failed',
-                               f'служба занята: {exc} (перезагрузите и повторите)')
+        if not self._backup_registry(service_key):
+            return Outcome(action, 'failed',
+                           'копия ветки службы не сохранена — служба не удалена')
+        _run([winapi.system_tool('sc.exe'), 'stop', name], timeout=30)
+        time.sleep(1.5)
+        status, detail = self._delete_registry_key(service_key)
+        if status == 'failed':
+            return Outcome(action, 'failed',
+                           f'служба занята: {detail} (перезагрузите и повторите)')
         if status == 'not_found':
             return Outcome(action, 'not_found', name)
         return Outcome(action, 'done', f'служба {name}')
@@ -230,7 +225,8 @@ class Fixer:
         if not self._backup_task(name):
             return Outcome(action, 'failed',
                            'не удалось сохранить XML задачи для отката')
-        completed = _run(['schtasks', '/Delete', '/TN', '\\' + name, '/F'])
+        completed = _run([winapi.system_tool('schtasks.exe'), '/Delete',
+                          '/TN', '\\' + name, '/F'])
         if completed.returncode != 0:
             text = completed.stderr.decode('cp866', errors='replace').strip()
             return Outcome(action, 'failed', text or 'schtasks не удалил задачу')
@@ -242,7 +238,9 @@ class Fixer:
         if self.dry_run:
             return Outcome(action, 'planned', 'удалить правило брандмауэра')
         if not self._firewall_backed_up:
-            self._backup_registry(key)
+            if not self._backup_registry(key):
+                return Outcome(action, 'failed',
+                               'копия правил брандмауэра не сохранена')
             self._firewall_backed_up = True
         status = registry.delete_value(key, action.name)
         detail = f'правило [{action.name}]'
@@ -255,7 +253,8 @@ class Fixer:
     def _reload_firewall(self) -> None:
         """Применить удаление правил сразу — перезапустить службу брандмауэра."""
         try:
-            _run(['powershell', '-NoProfile', '-NonInteractive', '-Command',
+            _run([winapi.system_tool('powershell.exe'), '-NoProfile',
+                  '-NonInteractive', '-Command',
                   'Restart-Service mpssvc -Force -ErrorAction SilentlyContinue'],
                  timeout=90)
         except (OSError, subprocess.SubprocessError):
@@ -268,8 +267,11 @@ class Fixer:
             return Outcome(action, 'planned', 'удалить мёртвую запись AV/FW')
         if not registry.exists(path):
             return Outcome(action, 'not_found', path)
-        self._backup_registry(path)
-        return Outcome(action, registry.delete_key(path), path)
+        if not self._backup_registry(path):
+            return Outcome(action, 'failed',
+                           'копия ветки не сохранена — запись не удалена')
+        status, detail = self._delete_registry_key(path)
+        return Outcome(action, status, detail or path)
 
     def _do_shortcut(self, action: act.Action) -> Outcome:
         return self._delete_path(action, action.path)
@@ -291,7 +293,8 @@ class Fixer:
             return Outcome(action, 'not_found', str(source))
         if self.dry_run:
             return Outcome(action, 'planned', 'исправить ярлык')
-        self._backup_edit(source)
+        if not self._backup_edit(source):
+            return Outcome(action, 'failed', 'копия ярлыка не сохранена')
         if winapi.create_shortcut(str(source), action.target, action.value):
             return Outcome(action, 'done', f'{source} -> {action.target}')
         return Outcome(action, 'failed', 'ярлык не перезаписан')
@@ -304,14 +307,11 @@ class Fixer:
         target = Path(os.path.expandvars(action.path))
         if self.dry_run:
             return Outcome(action, 'planned', 'завершить процесс и убрать файл')
-        actual = winapi.process_image_path(pid)
-        if not actual:
+        reason = winapi.terminate_process_checked(pid, str(target))
+        if reason == 'процесс уже завершён':
             return Outcome(action, 'not_found', f'PID {pid} уже завершён')
-        if os.path.normcase(os.path.abspath(actual)) != os.path.normcase(
-                os.path.abspath(str(target))):
-            return Outcome(action, 'failed', 'PID уже занят другим процессом')
-        if not winapi.terminate_process(pid):
-            return Outcome(action, 'failed', 'процесс не завершён')
+        if reason:
+            return Outcome(action, 'failed', reason)
         if target.exists():
             if self._quarantine(target):
                 return Outcome(action, 'done', f'PID {pid}, файл в карантине')
@@ -322,7 +322,8 @@ class Fixer:
         if self.dry_run:
             return Outcome(action, 'planned', 'отменить BITS-задание')
         try:
-            completed = _run(['bitsadmin', '/cancel', action.name], timeout=60)
+            completed = _run([winapi.system_tool('bitsadmin.exe'), '/cancel',
+                              action.name], timeout=60)
         except (OSError, subprocess.SubprocessError) as exc:
             return Outcome(action, 'failed', str(exc))
         if completed.returncode != 0:
@@ -350,7 +351,9 @@ class Fixer:
                 checkpoint.commit()
             finally:
                 checkpoint.close()
-            self._backup_edit(database)
+            if not self._backup_edit(database):
+                return Outcome(action, 'failed',
+                               'копия базы не сохранена — движок не удалён')
             connection = sqlite3.connect(database)
             try:
                 cursor = connection.execute(
@@ -380,9 +383,34 @@ class Fixer:
     def _do_ads(self, action: act.Action) -> Outcome:
         if self.dry_run:
             return Outcome(action, 'planned', 'удалить поток')
+        if not self._backup_ads(action.path, action.name):
+            return Outcome(action, 'failed',
+                           'копия потока не сохранена — поток не удалён')
         if _delete_ads(action.path, action.name):
             return Outcome(action, 'done', f'{action.path}:{action.name}')
         return Outcome(action, 'failed', 'поток не удалён (нет прав или файла)')
+
+    def _backup_ads(self, path: str, stream: str) -> bool:
+        """Сохранить содержимое потока NTFS: удаление тоже обратимо."""
+        try:
+            data = Path(f'{path}:{stream}').read_bytes()
+        except OSError:
+            return False
+        digest = hashlib.sha1(
+            f'{path}:{stream}'.lower().encode('utf-8', 'surrogatepass')
+        ).hexdigest()[:16]
+        target = self.backup_dir / 'files' / 'ads' / f'{digest}.bin'
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        except OSError:
+            return False
+        self._manifest.append({
+            'kind': 'ads',
+            'original': f'{path}:{stream}',
+            'stored': str(target.relative_to(self.backup_dir)),
+        })
+        return True
 
     def _do_browser(self, action: act.Action) -> Outcome:
         from . import browsers
@@ -402,17 +430,12 @@ class Fixer:
         status, detail = extensions.apply(action.browser, action.path,
                                           self._backup_edit)
         folder = extensions.folder(action.path)
-        if folder.exists():
+        if status == 'done' and folder.exists():
             if self._quarantine(folder):
                 status = 'done'
                 detail += '; папка расширения в карантине'
             else:
-                try:
-                    shutil.rmtree(folder)
-                    status = 'done'
-                    detail += '; папка расширения удалена'
-                except OSError as exc:
-                    detail += f'; папку удалить не удалось: {exc}'
+                detail += '; папка расширения не удалена (нет прав)'
         return Outcome(action, status, detail)
 
     def _do_hosts(self, action: act.Action) -> Outcome:
@@ -434,7 +457,8 @@ class Fixer:
             if not suspicious:
                 return Outcome(action, 'skipped',
                                'подозрительных записей не найдено')
-            self._backup_hosts(path)
+            if not self._backup_hosts(path):
+                return Outcome(action, 'failed', 'копия hosts не сохранена')
             content = ''.join(kept)
             if content and not content.endswith('\n'):
                 content += '\n'
@@ -454,16 +478,20 @@ class Fixer:
             return Outcome(action, 'failed', str(exc))
         return Outcome(action, 'done', detail)
 
-    def _backup_hosts(self, source: Path) -> None:
+    def _backup_hosts(self, source: Path) -> bool:
         target = (self.backup_dir / 'files' / 'hosts'
                   / f'hosts_{datetime.now():%Y%m%d_%H%M%S}.txt')
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+        except (OSError, shutil.Error):
+            return False
         self._manifest.append({
             'kind': 'hosts',
             'original': str(source),
             'stored': str(target.relative_to(self.backup_dir)),
         })
+        return True
 
     @staticmethod
     def _make_writable(path: Path) -> None:
@@ -523,7 +551,8 @@ class Fixer:
     def _backup_task(self, name: str) -> bool:
         """Сохранить XML задачи перед удалением (для отката)."""
         try:
-            completed = _run(['schtasks', '/Query', '/TN', '\\' + name, '/XML'],
+            completed = _run([winapi.system_tool('schtasks.exe'), '/Query',
+                              '/TN', '\\' + name, '/XML'],
                              timeout=60)
         except (OSError, subprocess.SubprocessError):
             return False
@@ -544,34 +573,102 @@ class Fixer:
         })
         return True
 
-    def _backup_registry(self, notation: str) -> None:
+    def _backup_registry(self, notation: str) -> bool:
         target = self.backup_dir / 'reg' / f'{registry.safe_name(notation)}.reg'
         ok, _message = registry.export_key(notation, str(target))
-        if ok:
-            self._manifest.append({
-                'kind': 'reg',
-                'original': notation,
-                'stored': str(target.relative_to(self.backup_dir)),
-            })
+        if not ok:
+            return False
+        self._manifest.append({
+            'kind': 'reg',
+            'original': notation,
+            'stored': str(target.relative_to(self.backup_dir)),
+        })
+        return True
 
-    def _backup_registry_value(self, notation: str) -> None:
+    def _backup_registry_value(self, notation: str) -> bool:
         hive_name, subkey = registry.split_notation(notation)
         parent = f'{hive_name}\\{subkey}'
-        self._backup_registry(parent)
+        return self._backup_registry(parent)
 
-    def _backup_edit(self, source: Path) -> None:
+    def _backup_registry_dacl(self, notation: str) -> str:
+        """Сохранить DACL ключа перед снятием защиты; '' — не удалось."""
+        try:
+            root = registry.hive(notation)
+        except ValueError:
+            return ''
+        _hive_name, subkey = registry.split_notation(notation)
+        sddl = winapi.registry_dacl(root, subkey)
+        if not sddl:
+            return ''
+        target = (self.backup_dir / 'reg_sd'
+                  / f'{registry.safe_name(notation)}.sddl')
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(sddl, encoding='utf-8')
+        except OSError:
+            return ''
+        self._manifest.append({
+            'kind': 'reg_sd',
+            'original': notation,
+            'stored': str(target.relative_to(self.backup_dir)),
+        })
+        return sddl
+
+    def _delete_registry_key(self, notation: str) -> tuple:
+        """Удалить ключ; при отказе доступа — снять защиту и повторить.
+
+        Если после снятия защиты ключ удалить не удалось, исходный DACL
+        возвращается, чтобы не оставлять ключ с расширенными правами
+        (владелец при этом остаётся текущим пользователем).
+        """
+        try:
+            return registry.delete_key(notation), ''
+        except PermissionError:
+            pass
+        try:
+            root = registry.hive(notation)
+        except ValueError as exc:
+            return 'failed', str(exc)
+        _hive_name, subkey = registry.split_notation(notation)
+        sddl = self._backup_registry_dacl(notation)
+        if not winapi.take_registry_ownership(root, subkey):
+            return 'failed', 'нет доступа к ключу'
+        try:
+            return registry.delete_key(notation), ''
+        except OSError as exc:
+            if sddl:
+                winapi.apply_registry_dacl(root, subkey, sddl)
+            return 'failed', str(exc)
+
+    def _backup_edit(self, source: Path) -> bool:
         """Сохранить копию файла, который будет изменён (для отката)."""
         if source in self._edited_files:
-            return
-        target = self.backup_dir / 'files' / self._backup_relative(source)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
+            return True
+        target = self._backup_target(source)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+        except (OSError, shutil.Error):
+            return False
         self._edited_files.add(source)
         self._manifest.append({
             'kind': 'file_edit',
             'original': str(source),
             'stored': str(target.relative_to(self.backup_dir)),
         })
+        return True
+
+    def _backup_target(self, source: Path) -> Path:
+        """Свободный путь в бэкапе: существующий файл не перезаписывается."""
+        target = self.backup_dir / 'files' / self._backup_relative(source)
+        if not target.exists():
+            return target
+        index = 1
+        while True:
+            candidate = target.with_name(f'{target.stem}_{index}{target.suffix}')
+            if not candidate.exists():
+                return candidate
+            index += 1
 
     @staticmethod
     def _backup_relative(source: Path) -> Path:
@@ -588,35 +685,26 @@ class Fixer:
         if self.dry_run:
             kind = 'папка' if source.is_dir() else 'файл'
             return Outcome(action, 'planned', f'удалить {kind}')
-        if self._quarantine(source):
-            return Outcome(action, 'done', f'{expanded} (в карантин)')
-        try:
-            if source.is_dir() and not source.is_symlink():
-                shutil.rmtree(source)
-            else:
-                source.unlink()
-        except OSError as exc:
-            if not source.is_dir() and _schedule_delete(str(source)):
-                self._pending_reboot = True
-                return Outcome(action, 'done',
-                               f'{expanded} — будет удалён после перезагрузки')
-            return Outcome(action, 'failed', str(exc))
-        return Outcome(action, 'done', expanded)
+        if not self._quarantine(source):
+            return Outcome(action, 'failed',
+                           f'{expanded} — не удалось перенести в карантин, '
+                           f'файл не тронут')
+        return Outcome(action, 'done', f'{expanded} (в карантин)')
 
     def _quarantine(self, source: Path) -> bool:
         """Перенести объект в папку бэкапа; True — источник уже перемещён."""
-        target = self.backup_dir / 'files' / self._backup_relative(source)
+        target = self._backup_target(source)
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(source), str(target))
-            self._manifest.append({
-                'kind': 'file',
-                'original': str(source),
-                'stored': str(target.relative_to(self.backup_dir)),
-            })
-            return True
         except (OSError, shutil.Error):
             return False
+        self._manifest.append({
+            'kind': 'file',
+            'original': str(source),
+            'stored': str(target.relative_to(self.backup_dir)),
+        })
+        return True
 
     # --- служебное ---------------------------------------------------------
     def _close_processes(self, actions: List[act.Action]) -> None:
@@ -640,7 +728,7 @@ class Fixer:
             if not any(image_path == target or image_path.startswith(target + os.sep)
                        for target in targets):
                 continue
-            if winapi.terminate_process(process.pid):
+            if winapi.terminate_process_checked(process.pid, image) == '':
                 closed.append(process.name or image)
         if closed:
             self._log_line(f'[close] закрыто процессов: {len(closed)} — '
@@ -663,8 +751,8 @@ class Fixer:
         script = ("Checkpoint-Computer -Description 'RUSecurity' "
                   "-RestorePointType 'MODIFY_SETTINGS'")
         try:
-            completed = _run(['powershell', '-NoProfile', '-NonInteractive',
-                              '-Command', script], timeout=180)
+            completed = _run([winapi.system_tool('powershell.exe'), '-NoProfile',
+                              '-NonInteractive', '-Command', script], timeout=180)
         except (OSError, subprocess.SubprocessError) as exc:
             self._restore_message = f'точка восстановления не создана: {exc}'
             return self._restore_message
