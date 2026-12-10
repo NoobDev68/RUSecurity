@@ -786,10 +786,14 @@ class Fixer:
     def _write_manifest(self) -> None:
         if not self._manifest or self.dry_run:
             return
+        # Права ключа (reg_sd) применяются после восстановления самой ветки:
+        # при обратном порядке ключа ещё нет и запись «missing».
+        items = sorted(self._manifest,
+                       key=lambda item: 1 if item.get('kind') == 'reg_sd' else 0)
         payload = {
             'created': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
             'items': [dict(item, id=index + 1)
-                      for index, item in enumerate(self._manifest)],
+                      for index, item in enumerate(items)],
         }
         try:
             self.backup_dir.mkdir(parents=True, exist_ok=True)

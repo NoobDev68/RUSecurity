@@ -1030,7 +1030,7 @@ def take_registry_owner(hive: int, subkey: str) -> bool:
     if not sid:
         return False
     try:
-        key = winreg.OpenKey(hive, subkey, 0, _KEY_WRITE_OWNER | winreg.KEY_READ)
+        key = winreg.OpenKey(hive, subkey, 0, _KEY_WRITE_OWNER)
     except OSError:
         return False
     try:
@@ -1064,7 +1064,7 @@ def grant_registry_access(hive: int, subkey: str) -> bool:
                                  ctypes.byref(acl)) != 0:
         return False
     try:
-        key = winreg.OpenKey(hive, subkey, 0, _KEY_WRITE_DAC | winreg.KEY_READ)
+        key = winreg.OpenKey(hive, subkey, 0, _KEY_WRITE_DAC)
     except OSError:
         return False
     try:
@@ -1089,7 +1089,7 @@ def registry_dacl(hive: int, subkey: str) -> str:
     if not IS_WINDOWS:
         return ''
     try:
-        key = winreg.OpenKey(hive, subkey, 0, _READ_CONTROL | winreg.KEY_READ)
+        key = winreg.OpenKey(hive, subkey, 0, _READ_CONTROL)
     except OSError:
         return ''
     try:
@@ -1128,8 +1128,7 @@ def apply_registry_dacl(hive: int, subkey: str, sddl: str) -> bool:
         return False
     try:
         try:
-            key = winreg.OpenKey(hive, subkey, 0,
-                                 _KEY_WRITE_DAC | _READ_CONTROL | winreg.KEY_READ)
+            key = winreg.OpenKey(hive, subkey, 0, _KEY_WRITE_DAC)
         except OSError:
             return False
         try:

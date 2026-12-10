@@ -663,3 +663,18 @@ def test_protected_key_dacl_restored_when_backup_fails(tmp_path, monkeypatch):
     status, _detail = fixer._delete_registry_key(r'HKCU\Software\Prot')
     assert status == 'failed'
     assert applied and applied[0][2] == 'D:PROTECTED'
+
+def test_manifest_puts_reg_sd_after_reg(tmp_path):
+    import json
+
+    from rusecurity.fixer import execute
+
+    fixer = execute.Fixer(tmp_path / 'backups', tmp_path / 'log.txt')
+    fixer._manifest = [
+        {'kind': 'reg_sd', 'original': r'HKCU\X', 'stored': 'reg_sd/x.sddl'},
+        {'kind': 'reg', 'original': r'HKCU\X', 'stored': 'reg/x.reg'},
+    ]
+    fixer._write_manifest()
+    data = json.loads((tmp_path / 'backups' / 'manifest.json')
+                      .read_text(encoding='utf-8'))
+    assert [item['kind'] for item in data['items']] == ['reg', 'reg_sd']
