@@ -17,3 +17,7 @@ jobs:
         run: python -m pip install --upgrade pip pytest
       - name: Run tests
         run: python -m pytest tests -q
+      - name: Corpus metrics
+        # Корпус не хранится в репозитории; шаг работает, если он рядом.
+        if: ${{ hashFiles('Parse_FRST_SafeZone/pairs/FRST_1.txt') != '' }}
+        run: python compare_all.py --limit 30
