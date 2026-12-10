@@ -481,13 +481,39 @@ def test_dacl_restored_when_delete_after_ownership_fails(tmp_path, monkeypatch):
     applied = []
     monkeypatch.setattr(registry, 'delete_key', lambda notation: (_ for _ in ())
                         .throw(PermissionError('denied')))
-    monkeypatch.setattr(winapi, 'take_registry_ownership', lambda *args: True)
+    monkeypatch.setattr(winapi, 'take_registry_owner', lambda *args: True)
+    monkeypatch.setattr(winapi, 'grant_registry_access', lambda *args: True)
     monkeypatch.setattr(fixer, '_backup_registry_dacl', lambda notation: 'D:OLD')
     monkeypatch.setattr(winapi, 'apply_registry_dacl',
                         lambda *args: applied.append(args) or True)
     status, _detail = fixer._delete_registry_key(r'HKCU\Software\RusecurityScanTest')
     assert status == 'failed'
     assert applied
+
+
+def test_dacl_saved_after_taking_owner_when_unreadable(tmp_path, monkeypatch):
+    from rusecurity.core import winapi
+    from rusecurity.fixer import execute
+
+    fixer = execute.Fixer(tmp_path / 'backups', tmp_path / 'log.txt')
+    applied = []
+    calls = []
+
+    def backup_dacl(notation):
+        calls.append(notation)
+        return '' if len(calls) == 1 else 'D:FROM-OWNER'
+
+    monkeypatch.setattr(registry, 'delete_key', lambda notation: (_ for _ in ())
+                        .throw(PermissionError('denied')))
+    monkeypatch.setattr(fixer, '_backup_registry_dacl', backup_dacl)
+    monkeypatch.setattr(winapi, 'take_registry_owner', lambda *args: True)
+    monkeypatch.setattr(winapi, 'grant_registry_access', lambda *args: True)
+    monkeypatch.setattr(winapi, 'apply_registry_dacl',
+                        lambda *args: applied.append(args) or True)
+    status, _detail = fixer._delete_registry_key(r'HKCU\Software\RusecurityScanTest')
+    assert status == 'failed'
+    assert len(calls) == 2
+    assert applied and applied[0][2] == 'D:FROM-OWNER'
 
 
 def test_extension_folder_kept_when_quarantine_fails(tmp_path, monkeypatch):

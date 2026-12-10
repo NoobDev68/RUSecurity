@@ -1019,8 +1019,8 @@ def dir_writable_by_users(path: str) -> bool:
     return False
 
 
-def take_registry_ownership(hive: int, subkey: str) -> bool:
-    """Снять защиту с ключа: владелец — текущий пользователь, полный доступ."""
+def take_registry_owner(hive: int, subkey: str) -> bool:
+    """Сделать текущего пользователя владельцем ключа, не меняя DACL."""
     if not IS_WINDOWS:
         return False
     _enable_privilege('SeTakeOwnershipPrivilege')
@@ -1032,15 +1032,24 @@ def take_registry_ownership(hive: int, subkey: str) -> bool:
     try:
         key = winreg.OpenKey(hive, subkey, 0, _KEY_WRITE_OWNER | winreg.KEY_READ)
     except OSError:
-        key = None
-    if key is not None:
-        try:
-            if advapi32.SetSecurityInfo(key.handle, _SE_REGISTRY_KEY,
+        return False
+    try:
+        return advapi32.SetSecurityInfo(key.handle, _SE_REGISTRY_KEY,
                                         _OWNER_SECURITY_INFORMATION, sid, None,
-                                        None, None) != 0:
-                return False
-        finally:
-            winreg.CloseKey(key)
+                                        None, None) == 0
+    finally:
+        winreg.CloseKey(key)
+
+
+def grant_registry_access(hive: int, subkey: str) -> bool:
+    """Выдать текущему пользователю полный доступ к ключу (ACE в DACL)."""
+    if not IS_WINDOWS:
+        return False
+    _enable_privilege('SeRestorePrivilege')
+    advapi32 = _advapi()
+    sid = _current_user_sid()
+    if not sid:
+        return False
     entry = _EXPLICIT_ACCESS_W()
     entry.grfAccessPermissions = _KEY_ALL_ACCESS
     entry.grfAccessMode = _GRANT_ACCESS
@@ -1059,13 +1068,20 @@ def take_registry_ownership(hive: int, subkey: str) -> bool:
     except OSError:
         return False
     try:
-        if advapi32.SetSecurityInfo(key.handle, _SE_REGISTRY_KEY,
-                                    _DACL_SECURITY_INFORMATION, None, None,
-                                    acl, None) != 0:
-            return False
-        return True
+        return advapi32.SetSecurityInfo(key.handle, _SE_REGISTRY_KEY,
+                                        _DACL_SECURITY_INFORMATION, None, None,
+                                        acl, None) == 0
     finally:
         winreg.CloseKey(key)
+
+
+def take_registry_ownership(hive: int, subkey: str) -> bool:
+    """Снять защиту с ключа: владелец — текущий пользователь, полный доступ."""
+    if not IS_WINDOWS:
+        return False
+    if not take_registry_owner(hive, subkey):
+        return False
+    return grant_registry_access(hive, subkey)
 
 
 def registry_dacl(hive: int, subkey: str) -> str:

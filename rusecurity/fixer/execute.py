@@ -617,9 +617,10 @@ class Fixer:
     def _delete_registry_key(self, notation: str) -> tuple:
         """Удалить ключ; при отказе доступа — снять защиту и повторить.
 
-        Если после снятия защиты ключ удалить не удалось, исходный DACL
-        возвращается, чтобы не оставлять ключ с расширенными правами
-        (владелец при этом остаётся текущим пользователем).
+        DACL сохраняется до расширения прав. Если прочитать его до смены
+        владельца нельзя, сначала меняется только владелец, затем DACL
+        сохраняется и права расширяются. При неудачном удалении DACL
+        возвращается (владелец остаётся текущим пользователем).
         """
         try:
             return registry.delete_key(notation), ''
@@ -631,7 +632,12 @@ class Fixer:
             return 'failed', str(exc)
         _hive_name, subkey = registry.split_notation(notation)
         sddl = self._backup_registry_dacl(notation)
-        if not winapi.take_registry_ownership(root, subkey):
+        if not sddl:
+            if winapi.take_registry_owner(root, subkey):
+                sddl = self._backup_registry_dacl(notation)
+        if not winapi.grant_registry_access(root, subkey):
+            if sddl:
+                winapi.apply_registry_dacl(root, subkey, sddl)
             return 'failed', 'нет доступа к ключу'
         try:
             return registry.delete_key(notation), ''
