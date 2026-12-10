@@ -479,11 +479,12 @@ def test_dacl_restored_when_delete_after_ownership_fails(tmp_path, monkeypatch):
 
     fixer = execute.Fixer(tmp_path / 'backups', tmp_path / 'log.txt')
     applied = []
+    monkeypatch.setattr(fixer, '_backup_registry', lambda notation: True)
+    monkeypatch.setattr(fixer, '_backup_registry_dacl', lambda notation: 'D:OLD')
     monkeypatch.setattr(registry, 'delete_key', lambda notation: (_ for _ in ())
                         .throw(PermissionError('denied')))
     monkeypatch.setattr(winapi, 'take_registry_owner', lambda *args: True)
     monkeypatch.setattr(winapi, 'grant_registry_access', lambda *args: True)
-    monkeypatch.setattr(fixer, '_backup_registry_dacl', lambda notation: 'D:OLD')
     monkeypatch.setattr(winapi, 'apply_registry_dacl',
                         lambda *args: applied.append(args) or True)
     status, _detail = fixer._delete_registry_key(r'HKCU\Software\RusecurityScanTest')
@@ -620,3 +621,45 @@ def test_ads_kept_when_backup_fails(tmp_path, monkeypatch):
     report = fixer.run(f'AlternateDataStreams: {victim}:probe [10]')
     assert report.outcomes[0].status == 'failed'
     assert open(stream_path, 'rb').read() == b'ads-data'
+
+def test_protected_key_backed_up_after_takeover(tmp_path, monkeypatch):
+    from rusecurity.core import winapi
+    from rusecurity.fixer import execute
+
+    fixer = execute.Fixer(tmp_path / 'backups', tmp_path / 'log.txt')
+    state = {'granted': False}
+
+    def backup(notation):
+        return state['granted']
+
+    def grant(*args):
+        state['granted'] = True
+        return True
+
+    monkeypatch.setattr(fixer, '_backup_registry', backup)
+    monkeypatch.setattr(fixer, '_backup_registry_dacl',
+                        lambda notation: 'D:PROTECTED')
+    monkeypatch.setattr(winapi, 'take_registry_owner', lambda *args: True)
+    monkeypatch.setattr(winapi, 'grant_registry_access', grant)
+    monkeypatch.setattr(registry, 'delete_key', lambda notation: 'done')
+    status, _detail = fixer._delete_registry_key(r'HKCU\Software\Prot')
+    assert status == 'done'
+    assert state['granted'] is True
+
+
+def test_protected_key_dacl_restored_when_backup_fails(tmp_path, monkeypatch):
+    from rusecurity.core import winapi
+    from rusecurity.fixer import execute
+
+    fixer = execute.Fixer(tmp_path / 'backups', tmp_path / 'log.txt')
+    applied = []
+    monkeypatch.setattr(fixer, '_backup_registry', lambda notation: False)
+    monkeypatch.setattr(fixer, '_backup_registry_dacl',
+                        lambda notation: 'D:PROTECTED')
+    monkeypatch.setattr(winapi, 'take_registry_owner', lambda *args: True)
+    monkeypatch.setattr(winapi, 'grant_registry_access', lambda *args: True)
+    monkeypatch.setattr(winapi, 'apply_registry_dacl',
+                        lambda *args: applied.append(args) or True)
+    status, _detail = fixer._delete_registry_key(r'HKCU\Software\Prot')
+    assert status == 'failed'
+    assert applied and applied[0][2] == 'D:PROTECTED'

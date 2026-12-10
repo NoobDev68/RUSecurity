@@ -174,11 +174,8 @@ class Fixer:
     def _do_reg_key(self, action: act.Action) -> Outcome:
         if self.dry_run:
             return Outcome(action, 'planned', 'удалить ключ')
-        if not registry.exists(action.path):
+        if registry.missing(action.path):
             return Outcome(action, 'not_found', action.path)
-        if not self._backup_registry(action.path):
-            return Outcome(action, 'failed',
-                           'копия ветки не сохранена — ключ не удалён')
         status, detail = self._delete_registry_key(action.path)
         return Outcome(action, status, detail or action.path)
 
@@ -205,9 +202,6 @@ class Fixer:
         if self.dry_run:
             return Outcome(action, 'planned', 'удалить службу')
         service_key = f'HKLM\\SYSTEM\\CurrentControlSet\\Services\\{name}'
-        if not self._backup_registry(service_key):
-            return Outcome(action, 'failed',
-                           'копия ветки службы не сохранена — служба не удалена')
         _run([winapi.system_tool('sc.exe'), 'stop', name], timeout=30)
         time.sleep(1.5)
         status, detail = self._delete_registry_key(service_key)
@@ -265,11 +259,8 @@ class Fixer:
                 f'\\{action.name}\\{action.guid}')
         if self.dry_run:
             return Outcome(action, 'planned', 'удалить мёртвую запись AV/FW')
-        if not registry.exists(path):
+        if registry.missing(path):
             return Outcome(action, 'not_found', path)
-        if not self._backup_registry(path):
-            return Outcome(action, 'failed',
-                           'копия ветки не сохранена — запись не удалена')
         status, detail = self._delete_registry_key(path)
         return Outcome(action, status, detail or path)
 
@@ -615,17 +606,25 @@ class Fixer:
         return sddl
 
     def _delete_registry_key(self, notation: str) -> tuple:
-        """Удалить ключ; при отказе доступа — снять защиту и повторить.
+        """Удалить ключ, обеспечив бэкап; при защите — снять её обратимо."""
+        if self._backup_registry(notation):
+            try:
+                return registry.delete_key(notation), ''
+            except PermissionError:
+                return self._force_delete_registry_key(notation,
+                                                       backup_done=True)
+            except OSError as exc:
+                return 'failed', str(exc)
+        return self._force_delete_registry_key(notation)
 
-        DACL сохраняется до расширения прав. Если прочитать его до смены
-        владельца нельзя, сначала меняется только владелец, затем DACL
-        сохраняется и права расширяются. При неудачном удалении DACL
-        возвращается (владелец остаётся текущим пользователем).
+    def _force_delete_registry_key(self, notation: str,
+                                   backup_done: bool = False) -> tuple:
+        """Снять защиту, сделать бэкап и удалить; DACL возвращается при сбое.
+
+        Сначала сохраняется DACL (если до смены владельца он не читается,
+        меняется только владелец), затем права расширяются, затем делается
+        копия ветки. Любая ошибка возвращает исходный DACL.
         """
-        try:
-            return registry.delete_key(notation), ''
-        except PermissionError:
-            pass
         try:
             root = registry.hive(notation)
         except ValueError as exc:
@@ -633,12 +632,17 @@ class Fixer:
         _hive_name, subkey = registry.split_notation(notation)
         sddl = self._backup_registry_dacl(notation)
         if not sddl:
-            if winapi.take_registry_owner(root, subkey):
-                sddl = self._backup_registry_dacl(notation)
+            if not winapi.take_registry_owner(root, subkey):
+                return 'failed', 'нет доступа к ключу'
+            sddl = self._backup_registry_dacl(notation)
         if not winapi.grant_registry_access(root, subkey):
             if sddl:
                 winapi.apply_registry_dacl(root, subkey, sddl)
             return 'failed', 'нет доступа к ключу'
+        if not backup_done and not self._backup_registry(notation):
+            if sddl:
+                winapi.apply_registry_dacl(root, subkey, sddl)
+            return 'failed', 'копия ветки не сохранена — ключ не удалён'
         try:
             return registry.delete_key(notation), ''
         except OSError as exc:
