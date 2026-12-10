@@ -26,11 +26,23 @@ _SECTION_LABELS: Dict[str, str] = {
     'Security Center': 'Центр безопасности',
     'MSCONFIG': 'Автозагрузка',
     'Scheduled Tasks': 'Задачи',
+    'Scheduled Tasks (эвристика)': 'Задачи',
     'Services / Drivers': 'Службы и драйверы',
+    'Services / Drivers (эвристика)': 'Службы и драйверы',
     'Alternate Data Streams': 'Потоки NTFS',
     'Firewall Rules': 'Брандмауэр',
     'Shortcuts': 'Ярлыки',
     'Files / Folders': 'Файлы',
+    'Files / Folders (эвристика)': 'Файлы',
+    'Требуют проверки': 'Требуют проверки',
+}
+
+# Эвристические секции: «Рекомендовано» их не отмечает автоматически.
+_HEURISTIC_SECTIONS = {
+    'Scheduled Tasks (эвристика)',
+    'Services / Drivers (эвристика)',
+    'Files / Folders (эвристика)',
+    'Требуют проверки',
 }
 
 _DIRECTIVES = ('restore_point', 'close_processes', 'empty_temp', 'browser_cache',
@@ -210,6 +222,7 @@ def findings(text: str) -> List[Finding]:
     """Список найденных элементов с категориями и видом действия."""
     result: List[Finding] = []
     category = 'Прочее'
+    recommended = True
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped:
@@ -219,6 +232,7 @@ def findings(text: str) -> List[Finding]:
             if 'Проверьте вручную' in title:
                 continue
             category = _SECTION_LABELS.get(title, 'Прочее')
+            recommended = title not in _HEURISTIC_SECTIONS
             continue
         if stripped.startswith(';'):
             continue
@@ -239,6 +253,7 @@ def findings(text: str) -> List[Finding]:
             kind_label=act.KIND_LABELS.get(action.kind, action.kind),
             manual=action.kind == act.MANUAL,
             note=action.manual_reason,
+            recommended=recommended,
         ))
     return result
 

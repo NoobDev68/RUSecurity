@@ -377,7 +377,8 @@ class TestFixlistFormat:
             'Task: {11111111-2222-3333-4444-555555555555} - System32\\Tasks\\Bad '
             '=> C:\\bad.exe <==== ВНИМАНИЕ\n',
         )
-        assert result.index('; ---- Registry (HKLM) ----') < result.index('; ---- Scheduled Tasks ----')
+        assert result.index('; ---- Registry (HKLM) ----') < result.index(
+            '; ---- Scheduled Tasks (эвристика) ----')
 
     def test_shell_overlay_dead_flagged_live_kept(self, tmp_path):
         dead, _ = _generate(

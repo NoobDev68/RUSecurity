@@ -359,10 +359,20 @@ _RE_DRIVER_FNAME = re.compile(r'([a-zA-Z0-9_]+\.sys)')
 # -- Known-malicious Chrome extension IDs (force-installed via HKLM) --
 
 
+# Команды легитимных задач не должны вести в пользовательские каталоги:
+# задача с системным именем и payload из AppData — типовое закрепление.
+_USER_TASK_MARKERS = (
+    '\\users\\', '\\appdata\\', '\\temp\\', '\\downloads\\',
+    '%temp%', '%tmp%', '%appdata%', '%userprofile%',
+)
+
+
 def _is_legit_task(norm_lower: str) -> bool:
     """Check if a scheduled task is a known-legitimate Windows/system task."""
-    task_name = norm_lower.split('=>', 1)[0]
-    return any(prefix in task_name for prefix in LEGIT_TASK_PREFIXES)
+    task_name, _sep, command = norm_lower.partition('=>')
+    if not any(prefix in task_name for prefix in LEGIT_TASK_PREFIXES):
+        return False
+    return not any(marker in command for marker in _USER_TASK_MARKERS)
 
 
 def _is_legit_driver_vendor(norm_lower: str) -> bool:
@@ -635,11 +645,28 @@ def check_hidden_program(entry: dict) -> bool:
 
 
 def check_suspicious_path(entry: dict) -> bool:
+    """Совпадение по компоненту пути, а не по произвольной подстроке."""
     norm = entry['normalized'].lower()
-    for pat in SUSPICIOUS_PATH_PATTERNS:
-        if pat in norm:
+    for pattern in SUSPICIOUS_PATH_PATTERNS:
+        if _path_component_match(norm, pattern):
             return True
     return False
+
+
+def _path_component_match(text: str, pattern: str) -> bool:
+    """``pattern`` найден как отдельный элемент пути (границы — разделители)."""
+    start = 0
+    while True:
+        index = text.find(pattern, start)
+        if index < 0:
+            return False
+        before_ok = index == 0 or text[index - 1] in '\\/'
+        end = index + len(pattern)
+        after_ok = (pattern.endswith(('\\', '/')) or end == len(text)
+                    or text[end] in '\\/; "')
+        if before_ok and after_ok:
+            return True
+        start = index + 1
 
 
 def is_legit_extension(entry: dict) -> bool:
@@ -765,7 +792,7 @@ def _needs_empty_temp(fix_entries: List[tuple]) -> bool:
             head = re.split(r'\s(?:->|=>)\s', norm_lower, maxsplit=1)[0]
             if any(marker in head for marker in TEMP_PATH_MARKERS):
                 return True
-        elif category == '17_files':
+        elif category.startswith('17_files'):
             if any(marker in norm_lower for marker in TEMP_PATH_MARKERS):
                 return True
     return False
@@ -775,12 +802,12 @@ def _needs_reboot(fix_entries: List[tuple]) -> bool:
     """Нужна ли перезагрузка: службы/драйверы и файлы драйверов."""
     for category, text in fix_entries:
         low = text.lower()
-        if category == '13_service':
+        if category.startswith('13_service'):
             # Мёртвая запись без файла/ImagePath удаляется без перезагрузки.
             if any(marker in low for marker in DEAD_SERVICE_MARKERS):
                 continue
             return True
-        if category == '17_files':
+        if category.startswith('17_files') or category == '18_review':
             if any(marker in low for marker in REBOOT_PATH_MARKERS):
                 return True
             if re.search(r'\.(?:sys|drv)\b', low):
@@ -1021,16 +1048,18 @@ def generate_fixlist(
         # Unsigned/missing drivers from suspicious paths or with suspicious names
         if entry.get('is_service_entry'):
             if entry.get('has_x_marker') or entry.get('has_unsigned'):
-                if _is_legit_driver_vendor(norm_lower):
+                # Вендор-имя без подписи — не повод пропускать запись.
+                if (_is_legit_driver_vendor(norm_lower)
+                        and not entry.get('has_unsigned')):
                     continue
-                if _is_suspicious_driver_name(norm):
-                    _add(original, '13_service')
+                if _is_legit_driver_vendor(norm_lower) or _is_suspicious_driver_name(norm):
+                    _add(original, '13_service_susp')
                     m = _RE_DRIVER_PATH.search(norm)
                     if m:
                         extra_paths.append(m.group(1))
                     continue
-                if '<====' in norm and not _is_legit_driver_vendor(norm_lower):
-                    _add(original, '13_service')
+                if '<====' in norm:
+                    _add(original, '13_service_susp')
                     continue
 
         # ShortcutTarget with missing file
@@ -1069,17 +1098,17 @@ def generate_fixlist(
         if is_suspicious_task(entry):
             msifiles = extract_msi_from_task(original)
             extra_msi.extend(msifiles)
-            _add(original, '12_task')
+            _add(original, '12_task_susp')
             continue
 
         # === STEP 8: Suspicious paths ===
         if check_suspicious_path(entry):
-            _add(original, '17_files')
+            _add(original, '17_files_susp')
             continue
 
         # === STEP 9: Hidden programs (adware) ===
         if check_hidden_program(entry):
-            _add(original, '17_files')
+            _add(original, '17_files_susp')
             continue
 
         # === STEP 10: Services/drivers with missing file or [X] marker ===
@@ -1146,7 +1175,7 @@ def generate_fixlist(
                 name in norm_lower for name in ADWARE_EXT_NAMES
             ):
                 continue
-            _add(original, _classify_entry(entry))
+            _add(original, '18_review')
             continue
 
     # === STEP 12: Weakened security settings (from Additional report) ===
@@ -1242,11 +1271,15 @@ def generate_fixlist(
         '10_security': '; ---- Security Center ----',
         '11_msconfig': '; ---- MSCONFIG ----',
         '12_task': '; ---- Scheduled Tasks ----',
+        '12_task_susp': '; ---- Scheduled Tasks (эвристика) ----',
         '13_service': '; ---- Services / Drivers ----',
+        '13_service_susp': '; ---- Services / Drivers (эвристика) ----',
         '14_ads': '; ---- Alternate Data Streams ----',
         '15_firewall': '; ---- Firewall Rules ----',
         '16_shortcut': '; ---- Shortcuts ----',
         '17_files': '; ---- Files / Folders ----',
+        '17_files_susp': '; ---- Files / Folders (эвристика) ----',
+        '18_review': '; ---- Требуют проверки ----',
     }
 
     last_section: Optional[str] = None

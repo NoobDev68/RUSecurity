@@ -86,6 +86,8 @@ class QuarantinePage(QWidget):
         for index, entry in enumerate(self._entries):
             created = QTableWidgetItem(entry.created or entry.backup.name)
             kind_label = {'reg': 'реестр', 'reg_new': 'значение реестра',
+                          'reg_sd': 'права реестра',
+                          'ads': 'поток NTFS',
                           'hosts': 'hosts',
                           'file_edit': 'файл настроек'}.get(entry.kind, 'файл')
             kind = QTableWidgetItem(i18n.tr(kind_label))

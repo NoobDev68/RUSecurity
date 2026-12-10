@@ -1306,6 +1306,7 @@ class RestorePage(QWidget):
     @staticmethod
     def _kinds_text(kinds: dict) -> str:
         labels = {'file': 'файлы', 'reg': 'реестр', 'reg_new': 'значение реестра',
+                  'reg_sd': 'права реестра', 'ads': 'потоки NTFS',
                   'file_edit': 'файл настроек', 'hosts': 'hosts',
                   'task': 'задачи'}
         parts = []
@@ -1363,6 +1364,8 @@ class RestorePage(QWidget):
         self._runs_open.setEnabled(has_run)
 
     _KIND_LABELS = {'file': 'файл', 'reg': 'реестр', 'reg_new': 'значение реестра',
+                    'reg_sd': 'права реестра',
+                    'ads': 'поток NTFS',
                     'file_edit': 'файл настроек', 'hosts': 'hosts', 'task': 'задача'}
 
     def _fill_entries(self, run: backup_restore.FixRun) -> None:

@@ -940,3 +940,71 @@ class TestWeakenedSecurity:
         )
         cmds = check_weakened_security(entry)
         assert len(cmds) == 0
+
+# --- ужесточение эвристик (аудит 10.12.2026) -----------------------------
+
+def test_unsigned_vendor_driver_is_not_whitelisted(tmp_path):
+    from GenFix import generate_fixlist
+
+    report = tmp_path / 'rusecurity-report.txt'
+    report.write_text(
+        '==== Services ====\n'
+        'S2 nvidia_helper; C:\\Windows\\System32\\drivers\\nvidia_helper.sys '
+        '[Файл не подписан]\n'
+        '==== Конец ====',
+        encoding='utf-8')
+    result = generate_fixlist(str(report), output_path=str(tmp_path / 'fixlist.txt'))
+    assert 'nvidia_helper' in result
+    assert 'эвристика' in result
+
+
+def test_task_with_payload_in_appdata_not_whitelisted(tmp_path):
+    from GenFix import generate_fixlist
+
+    report = tmp_path / 'rusecurity-report.txt'
+    report.write_text(
+        '==== Scheduled Tasks ====\n'
+        'Task: {11111111-2222-3333-4444-555555555555} - '
+        'System32\\Tasks\\Microsoft\\Windows\\WindowsUpdate\\Evil => '
+        'C:\\Users\\u\\AppData\\Roaming\\evil.exe <==== ВНИМАНИЕ\n'
+        '==== Конец ====',
+        encoding='utf-8')
+    result = generate_fixlist(str(report), output_path=str(tmp_path / 'fixlist.txt'))
+    assert 'WindowsUpdate\\Evil' in result
+
+
+def test_suspicious_path_matches_components_only():
+    from GenFix import check_suspicious_path
+
+    assert check_suspicious_path(
+        {'normalized': r'C:\ProgramData\Cache\app.exe'}) is True
+    assert check_suspicious_path(
+        {'normalized': r'C:\ProgramData\CacheTool\app.exe'}) is False
+    assert check_suspicious_path(
+        {'normalized': r'C:\ProgramData\Company-cache\app.exe'}) is False
+
+
+def test_heuristic_sections_are_not_recommended():
+    from rusecurity import analyzer
+
+    text = (
+        '; ---- Services / Drivers (эвристика) ----\n'
+        'S2 nvidia_helper; C:\\Windows\\System32\\drivers\\nvidia_helper.sys '
+        '[Файл не подписан]\n'
+        '; ---- Scheduled Tasks ----\n'
+        'Task: \\Microsoft\\Windows\\Bad => C:\\Windows\\System32\\cleanmgr.exe '
+        '[1 2026-01-01] (Microsoft)\n')
+    found = analyzer.findings(text)
+    assert len(found) == 2
+    assert found[0].recommended is False
+    assert found[1].recommended is True
+
+
+def test_event_log_name_is_validated(monkeypatch):
+    from rusecurity.core.sections import events
+
+    calls = []
+    monkeypatch.setattr(events, '_run_ps',
+                        lambda *args, **kwargs: calls.append(args) or '')
+    assert events._event_lines("Application'; Remove-Item C:\\", 'x') == []
+    assert calls == []
