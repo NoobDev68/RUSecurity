@@ -199,6 +199,8 @@ _TRANSLATIONS: Dict[str, str] = {
         'Wait for the operation to finish before closing the program.',
     'Собрано записей: {entries} в основном отчёте{addition} · время: {seconds} с':
         'Records collected: {entries} in the main report{addition} · time: {seconds} s',
+    ' · новых: {new} · устранено: {gone}':
+        ' · new: {new} · resolved: {gone}',
     ', {count} в дополнительном': ', {count} in the additional report',
     'Ошибка: {message}': 'Error: {message}',
     'Сканирование не удалось': 'Scan failed',

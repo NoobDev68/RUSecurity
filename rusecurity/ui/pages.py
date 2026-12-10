@@ -19,7 +19,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from .. import analyzer, config, exclusions, i18n, names, report_export
+from .. import (analyzer, config, exclusions, i18n, names, report_export,
+                snapshot)
 from ..core.scanner import ADDITION_OPTIONS, REPORT_OPTIONS, ScanOptions
 from ..fixer import actions as act
 from ..fixer import parse_fixlist, restore as backup_restore, schedule_reboot
@@ -83,6 +84,8 @@ class ScanPage(QWidget):
         self._option_boxes: Dict[str, QCheckBox] = {}
         self._stale = False
         self._inplace_scan = False
+        self._new_count = 0
+        self._gone_count = 0
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -576,6 +579,14 @@ class ScanPage(QWidget):
         self._all_findings = list(bundle.analysis.findings)
         self._recommended = dict(bundle.analysis.directives)
         self._stale = False
+        reports = config.reports_dir(config.load())
+        previous = snapshot.load(reports)
+        new_items, vanished = snapshot.diff(previous, self._all_findings)
+        snapshot.save(reports, self._all_findings)
+        self._new_count = len(new_items)
+        self._gone_count = vanished
+        self._log(f'С прошлого скана: новых — {len(new_items)}, '
+                  f'устранено — {vanished}')
         self._summary.setText(i18n.tr(
             'Собрано записей: {entries} в основном отчёте{addition} · время: {seconds} с',
             entries=result.entries, addition=addition_ui, seconds=duration))
@@ -606,12 +617,15 @@ class ScanPage(QWidget):
         self._populate_categories()
         self._fill_results(self._findings)
         counts = Counter(finding.category for finding in self._findings)
+        summary = ''
         if counts:
-            self._breakdown.setText(' · '.join(
+            summary = ' · '.join(
                 f'{i18n.tr(category)}: {count}'
-                for category, count in counts.most_common()))
-        else:
-            self._breakdown.setText('')
+                for category, count in counts.most_common())
+        if self._new_count or self._gone_count:
+            summary += i18n.tr(' · новых: {new} · устранено: {gone}',
+                               new=self._new_count, gone=self._gone_count)
+        self._breakdown.setText(summary)
         self._update_exclusions_note()
         self._update_empty_state()
         if reset_directives and self._findings:
