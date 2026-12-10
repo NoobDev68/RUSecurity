@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 from .core import winapi
 from .core.context import ScanCancelled, ScanContext
-from .core.sections import system
+from .core.sections import bcd, system
 from .core.textfmt import resolve_command_file
 from .fixer import actions as act
 from .fixer import browsers
@@ -29,7 +29,12 @@ log = logging.getLogger('rusecurity.deep')
 _SUSPICIOUS = re.compile(
     r'(?i)(?:mshta|wscript|cscript|rundll32|regsvr32|'
     r'certutil|bitsadmin|curl|wget|cmd(?:\.exe)?\s+/c|'
-    r'frombase64|-enc(?:odedcommand)?|https?://)')
+    r'frombase64|-enc(?:odedcommand)?|https?://|'
+    r'\biex\b|invoke-expression|downloadstring|downloadfile|'
+    r'frombase64string|-w(?:indowstyle)?\s+hidden|-nop\b|'
+    r'installutil|msbuild|schtasks(?:\.exe)?\s+/create|'
+    r'wmic\s+.*call\s+create|runas\s+/savecred|psexec|diskshadow|'
+    r'certutil\s+-urlcache)')
 _URL = re.compile(r'(?i)(?:https?://|www\.)\S+')
 _ROOT_EXT = {'.exe', '.scr', '.bat', '.cmd', '.com', '.pif', '.lnk', '.inf',
              '.vbs', '.js', '.jar'}
@@ -1776,6 +1781,195 @@ def _environment(ctx: ScanContext) -> List[DeepItem]:
     return result
 
 
+_PS_PROFILE_NAMES = ('Microsoft.PowerShell_profile.ps1', 'profile.ps1')
+_PS_PROFILE_FOLDERS = (('Documents', 'WindowsPowerShell'), ('Documents', 'PowerShell'))
+_PS_STRONG = re.compile(
+    r'(?i)(?:downloadstring|downloadfile|frombase64string|encodedcommand|'
+    r'-enc\b|mshta|certutil|bitsadmin|start-bitstransfer|webclient)')
+_PS_IEX = re.compile(r'(?i)(?:\biex\b|invoke-expression)')
+_PS_URL = re.compile(r'(?i)(?:https?://|download)')
+
+
+def _logon_scripts(ctx: ScanContext) -> List[DeepItem]:
+    """UserInitMprLogonScript: скрипт входа пользователя."""
+    result: List[DeepItem] = []
+    bases = [(winapi.HKCU, 'Environment', 'HKCU')]
+    for sid in ctx.users():
+        bases.append((winapi.HKU, f'{sid}\\Environment', f'HKU\\{sid}'))
+    for hive, key, display in bases:
+        raw = _value_string(winapi.read_value(hive, key,
+                                              'UserInitMprLogonScript'))
+        if not raw:
+            continue
+        path, exists = resolve_command_file(raw)
+        flags = []
+        if not exists:
+            flags.append('файл отсутствует')
+        if _user_path(path or raw):
+            flags.append('пользовательский путь')
+        if _SUSPICIOUS.search(raw):
+            flags.append('подозрительная команда')
+        result.append(DeepItem(
+            category='Логон-скрипты',
+            title=f'{display}\\{key}: [UserInitMprLogonScript] {_clip(raw, 200)}',
+            evidence=', '.join(flags) or 'значение задано',
+            fix_line=f'{display}\\{key}: [UserInitMprLogonScript] {raw}',
+            kind=act.REG_VALUE, recommended=not exists,
+            note='Скрипт выполняется при входе пользователя; удаление обратимо'))
+    return result
+
+
+def _screen_saver(ctx: ScanContext) -> List[DeepItem]:
+    """Экранная заставка как точка автозапуска."""
+    result: List[DeepItem] = []
+    bases = [(winapi.HKCU, r'Control Panel\Desktop', 'HKCU')]
+    for sid in ctx.users():
+        bases.append((winapi.HKU, f'{sid}\\Control Panel\\Desktop',
+                      f'HKU\\{sid}'))
+    for hive, key, display in bases:
+        raw = _value_string(winapi.read_value(hive, key, 'SCRNSAVE.EXE'))
+        if not raw:
+            continue
+        path, exists = resolve_command_file(raw)
+        flags = []
+        if not exists:
+            flags.append('файл отсутствует')
+        if _user_path(path or raw):
+            flags.append('пользовательский путь')
+        result.append(DeepItem(
+            category='Экранная заставка',
+            title=f'{display}\\{key}: [SCRNSAVE.EXE] {_clip(raw, 200)}',
+            evidence=', '.join(flags) or 'заставка задана вручную',
+            fix_line=f'{display}\\{key}: [SCRNSAVE.EXE] {raw}',
+            kind=act.REG_VALUE, recommended=not exists,
+            note='Файл заставки запускается при блокировке; удаление обратимо'))
+    return result
+
+
+def _pending_renames() -> List[DeepItem]:
+    """Отложенные файловые операции на перезагрузку."""
+    raw = winapi.read_value(winapi.HKLM, _SESSION, 'PendingFileRenameOperations')
+    if not raw:
+        return []
+    values = raw if isinstance(raw, list) else [str(raw)]
+    suspicious = []
+    for value in values:
+        text = str(value).strip()
+        low = text.lower()
+        if not text:
+            continue
+        if any(marker in low for marker in ('\\users\\', '\\temp\\',
+                                            '\\appdata\\', '\\downloads\\')):
+            suspicious.append(text)
+        elif low.endswith(('.exe', '.dll', '.sys', '.bat', '.cmd', '.ps1')):
+            suspicious.append(text)
+    if not suspicious:
+        return []
+    return [DeepItem(
+        category='Отложенные операции',
+        title=(f'HKLM\\{_SESSION}: [PendingFileRenameOperations] '
+               f'{_clip("; ".join(suspicious), 200)}'),
+        evidence='Файловые операции выполняются при перезагрузке',
+        kind=act.MANUAL, recommended=False,
+        note='Проверьте вручную: отложенная подмена или удаление файлов')]
+
+
+def _autologon() -> List[DeepItem]:
+    """Автоматический вход и пароль в открытом виде."""
+    key = r'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    result: List[DeepItem] = []
+    auto = _value_string(winapi.read_value(winapi.HKLM, key,
+                                           'AutoAdminLogon')).strip()
+    if auto.lower() in ('1', 'yes', 'true'):
+        result.append(DeepItem(
+            category='Автовход',
+            title=f'HKLM\\{key}: [AutoAdminLogon] {auto}',
+            evidence='Включён автоматический вход в систему',
+            fix_line=('Reg: reg add "HKLM\\SOFTWARE\\Microsoft\\Windows NT'
+                      '\\CurrentVersion\\Winlogon" /v "AutoAdminLogon" '
+                      '/t REG_SZ /d "0" /f'),
+            kind=act.REG_SET, recommended=False,
+            note='Отключит автовход; сохранённый пароль удаляется отдельно'))
+    password = _value_string(winapi.read_value(winapi.HKLM, key,
+                                               'DefaultPassword')).strip()
+    if password:
+        result.append(DeepItem(
+            category='Автовход',
+            title=f'HKLM\\{key}: [DefaultPassword] <скрыт>',
+            evidence='Пароль автоматического входа хранится в открытом виде',
+            fix_line=f'HKLM\\{key}: [DefaultPassword] ***',
+            kind=act.REG_VALUE, recommended=False,
+            note='Удаление уберёт сохранённый пароль; значение в отчёт не попадает'))
+    return result
+
+
+def _ps_profiles(ctx: ScanContext) -> List[DeepItem]:
+    """Профили PowerShell: скрипт выполняется при каждом запуске."""
+    result: List[DeepItem] = []
+    seen = set()
+    sources = []
+    for profile in ctx.profiles.values():
+        if not profile:
+            continue
+        for base in _PS_PROFILE_FOLDERS:
+            sources.append((Path(profile).joinpath(*base), _PS_PROFILE_NAMES))
+    program_files = Path(os.environ.get('ProgramFiles', r'C:\Program Files'))
+    sources.append((program_files / 'PowerShell', ('*/profile.ps1',)))
+    system_ps = (Path(os.environ.get('SystemRoot', r'C:\Windows'))
+                 / r'System32\WindowsPowerShell\v1.0')
+    sources.append((system_ps, ('profile.ps1',)))
+    for folder, patterns in sources:
+        if not folder.is_dir():
+            continue
+        for pattern in patterns:
+            for path in sorted(folder.glob(pattern)):
+                if not path.is_file():
+                    continue
+                marker = str(path).lower()
+                if marker in seen:
+                    continue
+                seen.add(marker)
+                try:
+                    text = path.read_text(encoding='utf-8',
+                                          errors='replace')[:200_000]
+                except OSError:
+                    continue
+                suspicious = any(
+                    _PS_STRONG.search(line)
+                    or (_PS_IEX.search(line) and _PS_URL.search(line))
+                    for line in text.splitlines())
+                if not suspicious:
+                    continue
+                result.append(DeepItem(
+                    category='Профили PowerShell',
+                    title=str(path),
+                    evidence='Подозрительные команды в профиле PowerShell',
+                    fix_line=str(path), kind=act.FILE, recommended=False,
+                    note='Профиль выполняется при запуске PowerShell; '
+                         'удаление в карантин обратимо'))
+    return result
+
+
+def _bcd_flags() -> List[DeepItem]:
+    """Загрузочные параметры, ослабляющие защиту."""
+    values = bcd.settings()
+    result: List[DeepItem] = []
+    checks = (
+        ('testsigning', 'yes', 'Тестовый режим подписи драйверов включён'),
+        ('nointegritychecks', 'yes', 'Проверка целостности драйверов отключена'),
+        ('hypervisorlaunchtype', 'off', 'Гипервизор отключён'),
+    )
+    for key, bad, title in checks:
+        value = values.get(key, '')
+        if value.strip().lower() != bad:
+            continue
+        result.append(DeepItem(
+            category='BCD', title=f'BCD: {key} {value}',
+            evidence=title, kind=act.MANUAL, recommended=False,
+            note='Изменение загрузочных параметров — только вручную, bcdedit'))
+    return result
+
+
 def collect(ctx: ScanContext) -> List[DeepItem]:
     """Собрать дополнительные записи для тщательного режима."""
     result: List[DeepItem] = []
@@ -1809,6 +2003,12 @@ def collect(ctx: ScanContext) -> List[DeepItem]:
         ('Тщательно: маршруты', lambda _ctx: _routes()),
         ('Тщательно: WMI-подписки', lambda _ctx: _wmi_subscriptions()),
         ('Тщательно: переменные окружения', _environment),
+        ('Тщательно: логон-скрипты', _logon_scripts),
+        ('Тщательно: экранная заставка', _screen_saver),
+        ('Тщательно: отложенные операции', lambda _ctx: _pending_renames()),
+        ('Тщательно: автовход', lambda _ctx: _autologon()),
+        ('Тщательно: профили PowerShell', _ps_profiles),
+        ('Тщательно: BCD-флаги', lambda _ctx: _bcd_flags()),
     )
     for label, check in checks:
         ctx.step(label)
