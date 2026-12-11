@@ -1085,28 +1085,28 @@ def take_registry_ownership(hive: int, subkey: str) -> bool:
 
 
 def registry_dacl(hive: int, subkey: str) -> str:
-    """DACL ключа в виде SDDL; пустая строка, если прочитать не удалось."""
+    """SDDL ключа: владелец и DACL; пустая строка, если прочитать не удалось."""
     if not IS_WINDOWS:
         return ''
     try:
         key = winreg.OpenKey(hive, subkey, 0, _READ_CONTROL)
     except OSError:
         return ''
+    flags = _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION
     try:
         advapi32 = _advapi()
         size = wintypes.DWORD(0)
-        advapi32.RegGetKeySecurity(key.handle, _DACL_SECURITY_INFORMATION,
-                                   None, ctypes.byref(size))
+        advapi32.RegGetKeySecurity(key.handle, flags, None, ctypes.byref(size))
         if not size.value:
             return ''
         descriptor = ctypes.create_string_buffer(size.value)
-        if advapi32.RegGetKeySecurity(key.handle, _DACL_SECURITY_INFORMATION,
-                                      descriptor, ctypes.byref(size)) != 0:
+        if advapi32.RegGetKeySecurity(key.handle, flags, descriptor,
+                                      ctypes.byref(size)) != 0:
             return ''
         text = wintypes.LPWSTR()
         length = wintypes.DWORD(0)
         if not advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                ctypes.byref(descriptor), 1, _DACL_SECURITY_INFORMATION,
+                ctypes.byref(descriptor), 1, flags,
                 ctypes.byref(text), ctypes.byref(length)):
             return ''
         try:
@@ -1118,22 +1118,36 @@ def registry_dacl(hive: int, subkey: str) -> str:
 
 
 def apply_registry_dacl(hive: int, subkey: str, sddl: str) -> bool:
-    """Вернуть ключу сохранённую DACL; False — не удалось."""
+    """Вернуть ключу сохранённые владельца и DACL; False — не удалось.
+
+    Старый формат (SDDL без ``O:``) применяется только как DACL.
+    """
     if not IS_WINDOWS or not sddl:
         return False
+    _enable_privilege('SeRestorePrivilege')
+    owner = sddl.upper().startswith('O:')
+    flags = _DACL_SECURITY_INFORMATION
+    if owner:
+        flags |= _OWNER_SECURITY_INFORMATION
     advapi32 = _advapi()
     descriptor = ctypes.c_void_p()
     if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl, 1, ctypes.byref(descriptor), None):
         return False
+    rights = _KEY_WRITE_DAC | (_KEY_WRITE_OWNER if owner else 0)
     try:
         try:
-            key = winreg.OpenKey(hive, subkey, 0, _KEY_WRITE_DAC)
+            key = winreg.OpenKey(hive, subkey, 0, rights)
         except OSError:
             return False
         try:
-            return advapi32.RegSetKeySecurity(
-                key.handle, _DACL_SECURITY_INFORMATION, descriptor) == 0
+            if advapi32.RegSetKeySecurity(key.handle, flags, descriptor) == 0:
+                return True
+            if owner:
+                # Владельца вернуть не удалось — хотя бы DACL.
+                return advapi32.RegSetKeySecurity(
+                    key.handle, _DACL_SECURITY_INFORMATION, descriptor) == 0
+            return False
         finally:
             winreg.CloseKey(key)
     finally:

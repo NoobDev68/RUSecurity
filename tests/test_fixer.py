@@ -464,8 +464,13 @@ def test_registry_dacl_roundtrip():
     winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_WRITE)
     try:
         sddl = winapi.registry_dacl(winreg.HKEY_CURRENT_USER, subkey)
-        assert sddl.startswith('D:')
+        assert sddl.startswith('O:')
+        assert 'D:' in sddl
         assert winapi.apply_registry_dacl(winreg.HKEY_CURRENT_USER, subkey, sddl)
+        # Старый формат (только DACL) тоже применяется.
+        dacl_only = 'D:' + sddl.split('D:', 1)[1]
+        assert winapi.apply_registry_dacl(winreg.HKEY_CURRENT_USER, subkey,
+                                          dacl_only)
     finally:
         try:
             winreg.DeleteKey(winreg.HKEY_CURRENT_USER, subkey)
@@ -678,3 +683,42 @@ def test_manifest_puts_reg_sd_after_reg(tmp_path):
     data = json.loads((tmp_path / 'backups' / 'manifest.json')
                       .read_text(encoding='utf-8'))
     assert [item['kind'] for item in data['items']] == ['reg', 'reg_sd']
+
+def test_quarantine_same_relative_gets_unique_names(tmp_path, monkeypatch):
+    from rusecurity.fixer import execute
+
+    fixer = execute.Fixer(tmp_path / 'backups', tmp_path / 'log.txt')
+    first = tmp_path / 'a.txt'
+    second = tmp_path / 'b.txt'
+    first.write_text('one', encoding='utf-8')
+    second.write_text('two', encoding='utf-8')
+    monkeypatch.setattr(
+        execute.Fixer, '_backup_relative',
+        staticmethod(lambda source: Path('same') / 'file.txt'))
+
+    assert fixer._quarantine(first) is True
+    assert fixer._quarantine(second) is True
+    stored = [item['stored'] for item in fixer._manifest]
+    assert len(stored) == 2
+    assert len(set(stored)) == 2
+    contents = sorted((tmp_path / 'backups' / path).read_text(encoding='utf-8')
+                      for path in stored)
+    assert contents == ['one', 'two']
+
+
+def test_backup_edit_and_quarantine_do_not_share_target(tmp_path, monkeypatch):
+    from rusecurity.fixer import execute
+
+    fixer = execute.Fixer(tmp_path / 'backups', tmp_path / 'log.txt')
+    edited = tmp_path / 'a.txt'
+    moved = tmp_path / 'b.txt'
+    edited.write_text('edited', encoding='utf-8')
+    moved.write_text('moved', encoding='utf-8')
+    monkeypatch.setattr(
+        execute.Fixer, '_backup_relative',
+        staticmethod(lambda source: Path('same') / 'file.txt'))
+
+    assert fixer._backup_edit(edited) is True
+    assert fixer._quarantine(moved) is True
+    stored = [item['stored'] for item in fixer._manifest]
+    assert len(set(stored)) == 2

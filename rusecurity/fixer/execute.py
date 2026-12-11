@@ -582,7 +582,7 @@ class Fixer:
         return self._backup_registry(parent)
 
     def _backup_registry_dacl(self, notation: str) -> str:
-        """Сохранить DACL ключа перед снятием защиты; '' — не удалось."""
+        """Сохранить владельца и DACL перед снятием защиты; '' — не удалось."""
         try:
             root = registry.hive(notation)
         except ValueError:
