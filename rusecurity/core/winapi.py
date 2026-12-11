@@ -7,6 +7,7 @@ Windows; на других ОС импорт не падает, но функц�
 from __future__ import annotations
 
 import ctypes
+import ntpath
 import os
 import winreg
 from ctypes import wintypes
@@ -18,9 +19,13 @@ IS_WINDOWS = os.name == 'nt'
 
 
 def system_tool(name: str) -> str:
-    """Абсолютный путь системной утилиты: поиска по PATH не будет."""
-    return os.path.join(os.environ.get('SystemRoot', r'C:\Windows'),
-                        'System32', name)
+    """Абсолютный путь системной утилиты: поиска по PATH не будет.
+
+    Путь всегда в формате Windows, даже если функция вызвана не на Windows
+    (например, из тестов): ``ntpath`` не зависит от текущей платформы.
+    """
+    return ntpath.join(os.environ.get('SystemRoot', r'C:\Windows'),
+                       'System32', name)
 
 if IS_WINDOWS:
     kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)

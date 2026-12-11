@@ -722,3 +722,10 @@ def test_backup_edit_and_quarantine_do_not_share_target(tmp_path, monkeypatch):
     assert fixer._quarantine(moved) is True
     stored = [item['stored'] for item in fixer._manifest]
     assert len(set(stored)) == 2
+
+def test_system_tool_returns_windows_path():
+    from rusecurity.core import winapi
+
+    path = winapi.system_tool('reg.exe')
+    assert path.lower().endswith(r'system32\reg.exe')
+    assert '/' not in path
