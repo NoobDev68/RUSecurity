@@ -14,7 +14,7 @@ from PySide6.QtGui import QDesktopServices, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
     QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu,
-    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
+    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
     QSizePolicy, QSpacerItem, QStackedWidget, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
@@ -28,6 +28,7 @@ from ..fixer.actions import BROWSER, KIND_LABELS
 from ..journal import Journal
 from .exclusions_dialog import ExclusionsDialog
 from .preview import preview_fix
+from .widgets import AssessmentDelegate, AssessmentLegend, GlowProgressBar
 from .workers import FixWorker, RestoreWorker, ScanBundle, ScanWorker
 
 _STATUS_RU = {
@@ -39,6 +40,45 @@ _STATUS_RU = {
     'planned': 'план',
     'close': 'процессы',
 }
+
+def _finding_assessment(finding: analyzer.Finding) -> Tuple[str, str]:
+    """Показать оценку для пользователя, не меняя решение анализатора."""
+    labels = {
+        analyzer.CLASS_THREAT: 'Угроза',
+        analyzer.CLASS_SECURITY: 'Проблема безопасности',
+        analyzer.CLASS_JUNK: 'Мусор',
+        analyzer.CLASS_SYSTEM: 'Системная проблема',
+    }
+    if finding.classification in labels and not finding.review:
+        basis = {
+            analyzer.CLASS_THREAT: 'обнаружен признак вредоносной активности',
+            analyzer.CLASS_SECURITY: 'небезопасная системная настройка',
+            analyzer.CLASS_JUNK: 'остаточная запись без рабочего объекта',
+            analyzer.CLASS_SYSTEM: 'возможная неисправность Windows или программы',
+        }[finding.classification]
+        return labels[finding.classification], basis
+    haystack = ' '.join((finding.category, finding.text, finding.note,
+                         finding.kind)).casefold()
+    if finding.manual or 'требуют проверки' in haystack or 'эвристик' in haystack:
+        return 'Требует проверки', 'эвристический или ручной анализ'
+    if any(token in haystack for token in (
+            'malicious', 'вредонос', 'hijack', 'угроз', 'adware',
+            'downloadstring', 'invoke-expression', 'frombase64', 'wmi')):
+        return 'Угроза', 'обнаружен признак вредоносной активности'
+    if any(token in haystack for token in (
+            'autologon', 'lsa', 'ntlm', 'wdigest', 'bcd', 'firewall',
+            'брандмауэр', 'acl', 'policy', 'политик', 'credential',
+            'com-перехват', 'com hijack')):
+        return 'Проблема безопасности', 'небезопасная системная настройка'
+    if any(token in haystack for token in (
+            'нет файла', 'no file', 'отсутств', 'осирот', 'orphan',
+            'мёртв', 'мертв', 'пуст', 'остат')):
+        if any(token in haystack for token in ('служб', 'драйвер')):
+            return 'Системная проблема', 'системная запись с отсутствующим объектом'
+        return 'Мусор', 'остаточная запись без рабочего объекта'
+    if any(token in haystack for token in ('служб', 'драйвер', 'ошибк')):
+        return 'Системная проблема', 'возможная неисправность Windows или программы'
+    return 'Требует проверки', 'автоматическая классификация недостаточно уверена'
 
 
 def card() -> Tuple[QFrame, QVBoxLayout]:
@@ -62,7 +102,14 @@ def page_header(title: str, subtitle: str) -> QWidget:
     subtitle_label = QLabel(subtitle)
     subtitle_label.setObjectName('PageSubtitle')
     subtitle_label.setWordWrap(True)
+    accent = QFrame()
+    accent.setFixedWidth(56)
+    accent.setFixedHeight(3)
+    accent.setStyleSheet(
+        'background: qlineargradient(x1:0, y1:0, x2:1, y2:0,'
+        ' stop:0 #4C8DFF, stop:1 #8B5CF6); border-radius: 2px;')
     layout.addWidget(title_label)
+    layout.addWidget(accent)
     layout.addWidget(subtitle_label)
     return holder
 
@@ -132,6 +179,13 @@ class ScanPage(QWidget):
         title_row.addStretch(1)
         options_layout.addLayout(title_row)
         options_layout.addLayout(self._build_options())
+        intercepts = self._option_boxes.get('intercepts')
+        if intercepts is not None:
+            intercepts.setToolTip(i18n.tr(
+                'Быстрые проверки: перехваты Winsock и URL-протоколов, '
+                'безопасный режим, KnownDLLs, кодеки, PUP-программы, битые '
+                'записи в списке программ и сетевые провайдеры. '
+                'Читают только реестр.'))
         self._deep = QCheckBox('Тщательное сканирование')
         self._deep.setObjectName('Deep')
         self._deep.setToolTip(i18n.tr(
@@ -166,10 +220,9 @@ class ScanPage(QWidget):
         self._stop.setObjectName('Secondary')
         self._stop.setVisible(False)
         self._stop.clicked.connect(self.stop_scan)
-        self._progress = QProgressBar()
+        self._progress = GlowProgressBar(14)
         self._progress.setRange(0, 0)
         self._progress.setMinimumWidth(240)
-        self._progress.setMinimumHeight(10)
         self._progress.setVisible(False)
         self._status = QLabel('Готово к сканированию.')
         self._status.setObjectName('Muted')
@@ -281,6 +334,9 @@ class ScanPage(QWidget):
                                     QSizePolicy.Policy.Maximum)
         layout.addWidget(self._summary)
 
+        self._assessment_legend = AssessmentLegend()
+        layout.addWidget(self._assessment_legend)
+
         filters = QHBoxLayout()
         filters.setSpacing(10)
         self._search = QLineEdit()
@@ -339,7 +395,7 @@ class ScanPage(QWidget):
 
         self._table = QTableWidget(0, 4)
         self._table.setObjectName('Results')
-        self._table.setHorizontalHeaderLabels(['', 'Категория', 'Действие', 'Элемент'])
+        self._table.setHorizontalHeaderLabels(['', 'Оценка', 'Категория', 'Элемент'])
         self._table.verticalHeader().setVisible(False)
         self._table.setAlternatingRowColors(True)
         self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -349,6 +405,7 @@ class ScanPage(QWidget):
         header_view.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         header_view.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         header_view.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self._table.setItemDelegateForColumn(1, AssessmentDelegate(self._table))
         self._table.verticalHeader().setDefaultSectionSize(24)
         self._table.setWordWrap(True)
         self._table.setMinimumHeight(220)
@@ -419,9 +476,8 @@ class ScanPage(QWidget):
         self._exclude.setToolTip(i18n.tr(
             'Скрыть выбранные элементы при следующих сканированиях'))
         self._exclude.clicked.connect(self.exclude_selected)
-        self._result_progress = QProgressBar()
+        self._result_progress = GlowProgressBar(14)
         self._result_progress.setRange(0, 0)
-        self._result_progress.setMinimumHeight(10)
         self._result_progress.setMinimumWidth(180)
         self._result_progress.setVisible(False)
         self._result_status = QLabel('')
@@ -605,9 +661,10 @@ class ScanPage(QWidget):
         self._summary.setText(i18n.tr(
             'Собрано записей: {entries} в основном отчёте{addition} · время: {seconds} с',
             entries=result.entries, addition=addition_ui, seconds=duration))
+        self._summary.setVisible(True)
         self._log(f'Анализ: найдено элементов — {len(self._all_findings)}')
         if bundle.analysis.deep_count:
-            self._log(i18n.tr('Тщательных находок: {count}',
+            self._log(i18n.tr('Дополнительных находок: {count}',
                               count=bundle.analysis.deep_count))
         counts = Counter(finding.category for finding in self._all_findings)
         for category, count in counts.most_common():
@@ -641,6 +698,7 @@ class ScanPage(QWidget):
             summary += i18n.tr(' · новых: {new} · устранено: {gone}',
                                new=self._new_count, gone=self._gone_count)
         self._breakdown.setText(summary)
+        self._breakdown.setVisible(bool(summary))
         self._update_exclusions_note()
         self._update_empty_state()
         if reset_directives and self._findings:
@@ -717,6 +775,9 @@ class ScanPage(QWidget):
         self._table.blockSignals(True)
         self._table.setRowCount(len(findings))
         for row, finding in enumerate(findings):
+            assessment, basis = _finding_assessment(finding)
+            if finding.note:
+                basis = finding.note
             check = QTableWidgetItem('—' if finding.manual else '')
             flags = (Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
             if not finding.manual:
@@ -724,23 +785,42 @@ class ScanPage(QWidget):
                 check.setCheckState(Qt.CheckState.Unchecked)
             check.setFlags(flags)
             self._table.setItem(row, 0, check)
-            category = QTableWidgetItem(i18n.tr(finding.category))
+            # Текст рисует AssessmentDelegate: заливка ячейки не даёт объёма,
+            # а плашка с градиентом и бликом читается лучше.
+            badge = QTableWidgetItem('')
+            badge.setData(AssessmentDelegate.ROLE, assessment)
+            badge.setToolTip(i18n.tr(
+                'Класс: {assessment}\nСтатус: {status}\nОснование: {basis}',
+                assessment=assessment,
+                status=('только вручную' if finding.manual
+                        else ('рекомендуется' if finding.recommended
+                              else 'требует решения пользователя')),
+                basis=basis))
+            self._table.setItem(row, 1, badge)
             if finding.manual:
                 action_text = i18n.tr('только вручную')
             else:
                 action_text = i18n.tr(finding.kind_label)
-            action = QTableWidgetItem(action_text)
+            # Тип действия — второй строкой и только если он не повторяет
+            # категорию: отдельная колонка отбирала место у главного столбца.
+            category_text = i18n.tr(finding.category)
+            if action_text.casefold() != category_text.casefold():
+                category_text = f'{category_text}\n{action_text}'
+            category = QTableWidgetItem(category_text)
             text = QTableWidgetItem(finding.text)
-            tooltip = finding.text
-            if finding.note:
-                tooltip += f'\n{i18n.tr(finding.note)}'
-            for item in (category, action, text):
+            tooltip_basis = finding.note or basis
+            tooltip = (f'{finding.text}\n'
+                       f'{i18n.tr("Класс: {assessment}", assessment=assessment)}\n'
+                       f'{i18n.tr("Статус: {status}", status=("только вручную" if finding.manual else ("рекомендуется" if finding.recommended else "требует решения пользователя")))}\n'
+                       f'{i18n.tr("Основание: {basis}", basis=tooltip_basis)}')
+            for item in (badge, category, text):
                 item.setToolTip(tooltip)
-            self._table.setItem(row, 1, category)
-            self._table.setItem(row, 2, action)
+            self._table.setItem(row, 2, category)
             self._table.setItem(row, 3, text)
         self._table.blockSignals(False)
         self._table.resizeRowsToContents()
+        self._assessment_legend.set_counts(
+            Counter(_finding_assessment(finding)[0] for finding in findings))
         self._count.setText(i18n.tr('Найдено элементов: {count}', count=len(findings)))
         self._apply_filter()
 
@@ -765,6 +845,7 @@ class ScanPage(QWidget):
         for row, finding in enumerate(self._rows):
             haystack = ' '.join((
                 finding.text, finding.category, i18n.tr(finding.category),
+                _finding_assessment(finding)[0],
                 finding.kind_label, i18n.tr(finding.kind_label),
                 finding.note, finding.fix)).casefold()
             visible = ((not query or query in haystack)

@@ -105,6 +105,22 @@ def test_findings_have_categories_and_manual_flag():
     assert items[1].kind_label == 'ярлыки'
     assert items[2].manual is True
     assert items[0].manual is False
+    assert items[0].classification == analyzer.CLASS_SYSTEM
+    assert items[1].classification == analyzer.CLASS_JUNK
+    assert items[2].classification == analyzer.CLASS_SECURITY
+    assert items[2].review is True
+
+
+def test_classify_finding_is_conservative():
+    assert analyzer.classify_finding(
+        'Файлы', 'PowerShell DownloadString http://example.test',
+        'file') == (analyzer.CLASS_THREAT, False)
+    assert analyzer.classify_finding(
+        'Задачи', 'Task: old => C:\\missing.exe (Нет файла)',
+        'task') == (analyzer.CLASS_JUNK, False)
+    assert analyzer.classify_finding(
+        'Задачи (эвристика)', 'подозрительная команда', 'task') == (
+            analyzer.CLASS_SECURITY, True)
 
 
 def test_directives_are_read_from_analysis():
@@ -139,6 +155,18 @@ def test_scan_options_defaults():
     without_addition = options.with_addition(False)
     assert not without_addition.addition_enabled()
     assert without_addition.processes is True
+
+
+def test_intercepts_are_separate_from_deep():
+    from rusecurity.core import scanner
+
+    options = scanner.ScanOptions()
+    assert options.intercepts is True
+    assert options.deep is False
+    assert options.enabled_labels().count('Быстрые проверки') == 1
+    without = scanner.ScanOptions(intercepts=False)
+    assert 'Быстрые проверки' not in without.enabled_labels()
+    assert scanner.ScanOptions().with_addition(False).intercepts is True
 
 
 def test_build_report_respects_options(monkeypatch):
@@ -246,3 +274,43 @@ def test_resolve_addition_accepts_old_rusecurity_name(tmp_path):
     legacy = tmp_path / names.LEGACY_RUSECURITY_ADDITION
     legacy.write_text('доп', encoding='utf-8')
     assert analyzer.resolve_addition(report) == legacy
+
+
+def test_scan_collects_intercepts_without_deep(tmp_path, monkeypatch):
+    from rusecurity import deep
+    from rusecurity.core import scanner
+    from rusecurity.core.context import ScanContext
+
+    report = tmp_path / 'report.txt'
+    report.write_text('r', encoding='utf-8')
+    calls = []
+    monkeypatch.setattr(
+        scanner.deep, 'collect_quick',
+        lambda users=(): [deep.DeepItem('Тест', 'перехват')])
+    monkeypatch.setattr(
+        scanner.deep, 'collect', lambda ctx: calls.append('deep') or [])
+    path, count = scanner._collect_extra(
+        ScanContext(), tmp_path, report, scanner.ScanOptions())
+    assert count == 1
+    assert path is not None and path.is_file()
+    assert calls == []
+
+
+def test_scan_removes_stale_extra_when_disabled(tmp_path, monkeypatch):
+    from rusecurity.core import scanner
+    from rusecurity.core.context import ScanContext
+
+    report = tmp_path / 'report.txt'
+    report.write_text('r', encoding='utf-8')
+    stale = tmp_path / 'rusecurity-deep.json'
+    stale.write_text('{}', encoding='utf-8')
+    calls = []
+    monkeypatch.setattr(
+        scanner.deep, 'collect_quick',
+        lambda users=(): calls.append('quick') or [])
+    path, count = scanner._collect_extra(
+        ScanContext(), tmp_path, report,
+        scanner.ScanOptions(intercepts=False))
+    assert (path, count) == (None, 0)
+    assert calls == []
+    assert not stale.exists()

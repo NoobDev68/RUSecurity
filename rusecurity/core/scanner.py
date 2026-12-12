@@ -25,6 +25,7 @@ REPORT_OPTIONS: Tuple[Tuple[str, str], ...] = (
     ('drivers', 'Драйверы'),
     ('sigcheck', 'SigCheck'),
     ('bcd', 'BCD'),
+    ('intercepts', 'Быстрые проверки'),
 )
 
 ADDITION_OPTIONS: Tuple[Tuple[str, str], ...] = (
@@ -57,6 +58,10 @@ class ScanOptions:
     drivers: bool = True
     sigcheck: bool = True
     bcd: bool = True
+    # Быстрые проверки перехватов (Winsock, URL-протоколы, SafeBoot,
+    # KnownDLLs, кодеки) идут в стандартном скане: они не читают файловую
+    # систему и не запускают PowerShell.
+    intercepts: bool = True
     accounts: bool = True
     security_center: bool = True
     programs: bool = True
@@ -236,19 +241,28 @@ def scan(output_dir: Path, include_addition: bool = True,
             except OSError:
                 pass
     entries = sum(len(section.lines) for section in report.sections)
-    deep_path: Optional[Path] = None
-    deep_count = 0
+    deep_path, deep_count = _collect_extra(ctx, output_dir, report_path, options)
+    return ScanResult(report=report_path, addition=addition_path, entries=entries,
+                      addition_entries=addition_entries, deep=deep_path,
+                      deep_count=deep_count)
+
+
+def _collect_extra(ctx: ScanContext, output_dir: Path, report_path: Path,
+                   options: ScanOptions) -> Tuple[Optional[Path], int]:
+    """Перехваты (стандартный скан) и тщательные проверки."""
+    items: List[deep.DeepItem] = []
+    if options.intercepts:
+        ctx.check_cancel()
+        items.extend(deep.collect_quick(ctx.users()))
     if options.deep:
         ctx.check_cancel()
-        items = deep.collect(ctx)
-        ctx.check_cancel()
-        deep_path = deep.save(output_dir / names.DEEP, report_path, items)
-        deep_count = len(items)
-    else:
+        items.extend(deep.collect(ctx))
+    if not items:
         try:
             (output_dir / names.DEEP).unlink()
         except OSError:
             pass
-    return ScanResult(report=report_path, addition=addition_path, entries=entries,
-                      addition_entries=addition_entries, deep=deep_path,
-                      deep_count=deep_count)
+        return None, 0
+    ctx.check_cancel()
+    path = deep.save(output_dir / names.DEEP, report_path, items)
+    return path, len(items)

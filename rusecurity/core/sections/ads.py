@@ -28,6 +28,8 @@ _SKIP_DIRS = (
     r'programdata\microsoft\windows\wer',
     r'programdata\microsoft\windows\appreadiness',
     r'programdata\microsoft\windows\caches',
+    # Каталоги тестов pytest: потоки в них создаёт сам проект при прогоне.
+    r'pytest-of-',
 )
 
 

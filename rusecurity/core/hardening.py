@@ -39,9 +39,10 @@ SEC_NETWORK = 'Сетевое окружение'
 SEC_FIREWALL = 'Брандмауэр'
 SEC_LOGGING = 'Журналирование'
 SEC_OTHER = 'Обновления и прочее'
+SEC_UAC = 'Контроль учётных записей'
 
 SECTIONS: Tuple[str, ...] = (SEC_CREDENTIALS, SEC_REMOTE, SEC_NETWORK,
-                             SEC_FIREWALL, SEC_LOGGING, SEC_OTHER)
+                             SEC_FIREWALL, SEC_LOGGING, SEC_OTHER, SEC_UAC)
 _SECTION_ORDER = {name: index for index, name in enumerate(SECTIONS)}
 
 _OPS: Dict[str, Callable[[object, object], bool]] = {
@@ -53,6 +54,7 @@ _OPS: Dict[str, Callable[[object, object], bool]] = {
 
 # --- пути реестра ----------------------------------------------------------
 _LSA = r'SYSTEM\CurrentControlSet\Control\Lsa'
+_UAC = r'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
 _RDP_TS = r'SYSTEM\CurrentControlSet\Control\Terminal Server'
 _RDP_TCP = r'SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
 _LANMAN_SERVER = r'SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters'
@@ -391,6 +393,46 @@ RULES: Tuple[Rule, ...] = (
             'часто прикрывается вредоносный код.',
        risk='Легитимные обфусцированные скрипты (инсталляторы, скрипты '
             'развёртывания) могут быть заблокированы.'),
+
+    # --- контроль учётных записей (UAC) ----------------------------------
+    _r('uac_enable', SEC_UAC, _UAC, 'EnableLUA',
+       'Контроль учётных записей (UAC) включён', '==', 1, '1', ISSUE_HIGH,
+       note='Без UAC программы запускаются с полными правами без '
+            'подтверждения: любая ошибка или скрипт сразу получает контроль '
+            'над системой.',
+       risk='После включения Windows начнёт спрашивать подтверждение при '
+            'запуске программ от администратора; часть старых программ может '
+            'требовать повторного запуска от имени администратора.',
+       how_to='Панель управления → Учётные записи пользователей → Изменение '
+              'параметров контроля учётных записей; перезагрузка обязательна.',
+       command="Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows"
+               "\\CurrentVersion\\Policies\\System' -Name EnableLUA -Value 1",
+       reboot=True),
+    _r('uac_prompt', SEC_UAC, _UAC, 'ConsentPromptBehaviorAdmin',
+       'UAC запрашивает подтверждение у администратора', '!=', 0, '5',
+       ISSUE_HIGH,
+       note='Значение 0 отключает запрос подтверждения для администраторов — '
+            'программы повышаются молча.',
+       risk='При значении 5 подтверждение запрашивается только для сторонних '
+            'программ, настройки Windows применяются без запроса; вариант 2 '
+            'запрашивает подтверждение всегда.',
+       how_to='Панель управления → Учётные записи пользователей → Изменение '
+              'параметров контроля учётных записей.',
+       command="Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows"
+               "\\CurrentVersion\\Policies\\System' -Name "
+               "ConsentPromptBehaviorAdmin -Value 5"),
+    _r('uac_secure_desktop', SEC_UAC, _UAC, 'PromptOnSecureDesktop',
+       'Запрос UAC на защищённом рабочем столе', '==', 1, '1', ISSUE_MEDIUM,
+       note='Окно запроса на защищённом рабочем столе нельзя подделать другим '
+            'приложением; без него возможна подмена окна подтверждения.',
+       risk='Экран подтверждения затемняется, а Remote Desktop и некоторые '
+            'средства удалённого управления могут вести себя иначе.',
+       how_to='Локальная политика безопасности → Параметры безопасности → '
+              'Локальные политики → Параметры безопасности → «Поведение '
+              'запроса повышения прав».',
+       command="Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows"
+               "\\CurrentVersion\\Policies\\System' -Name PromptOnSecureDesktop "
+               "-Value 1"),
 )
 
 _RULES_BY_ID: Dict[str, Rule] = {rule.id: rule for rule in RULES}

@@ -9,7 +9,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QFrame, QHBoxLayout, QHeaderView, QLabel,
-    QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+    QMessageBox, QPushButton, QScrollArea, QSizePolicy,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -19,6 +19,7 @@ from ..fixer import schedule_reboot
 from . import theme
 from .pages import card, page_header
 from .preview import preview_fix
+from .widgets import GlowProgressBar
 from .workers import FixWorker, HardeningWorker
 
 _COLUMNS = ('', 'Раздел', 'Проверка', 'Сейчас', 'Должно быть', 'Важность')
@@ -99,9 +100,8 @@ class HardeningPage(QWidget):
         self._start = QPushButton('Проверить')
         self._start.setObjectName('Primary')
         self._start.clicked.connect(self.start_check)
-        self._progress = QProgressBar()
+        self._progress = GlowProgressBar(14)
         self._progress.setRange(0, 0)
-        self._progress.setMinimumHeight(10)
         self._progress.setVisible(False)
         self._status = QLabel('Готово к проверке.')
         self._status.setObjectName('Muted')

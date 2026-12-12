@@ -57,6 +57,37 @@ _DIRECTIVE_LINES = {
 _SKIP_KINDS = {act.NOOP, act.CLOSE_PROCESSES, act.RESTORE_POINT, act.REBOOT,
                act.EMPTY_TEMP, act.BROWSER_CACHE, act.EXPORT_KEY}
 
+CLASS_THREAT = 'threat'
+CLASS_SECURITY = 'security'
+CLASS_JUNK = 'junk'
+CLASS_SYSTEM = 'system'
+
+
+def classify_finding(category: str, text: str, kind: str,
+                     manual: bool = False) -> tuple[str, bool]:
+    """Консервативно определить класс обычной находки и необходимость проверки."""
+    value = f'{category} {text}'.casefold()
+    review = manual or any(marker in category.casefold()
+                           for marker in ('эвристика', 'требуют проверки'))
+    if ((kind in (act.HOSTS, act.EXTENSION)
+         and any(marker in value for marker in
+                 ('malicious', 'вредонос', 'hijack', 'adware', 'угроз', 'подозр')))
+            or any(marker in value for marker in
+                   ('downloadstring', 'invoke-expression', 'frombase64',
+                    'powershell -enc', 'wmic call create', 'runas /savecred',
+                    'certutil -urlcache'))):
+        return CLASS_THREAT, review
+    if any(marker in value for marker in
+           ('нет файла', 'no file', 'отсутствует путь', 'orphan', 'осирот',
+            'пустая запись', 'мёртв', 'мертв')):
+        return CLASS_JUNK, review
+    if kind in (act.SERVICE, act.SECURITY_PROVIDER, act.SHORTCUT,
+                act.SHORTCUT_TARGET, act.SHORTCUT_CLEAN, act.FILE):
+        return CLASS_SYSTEM, review
+    if kind == act.ADS:
+        return CLASS_JUNK, review
+    return CLASS_SECURITY, review
+
 
 @dataclass
 class Finding:
@@ -72,6 +103,8 @@ class Finding:
     # Входит в набор «Рекомендовано»: проверка уверенно указывает на проблему.
     # Находки GenFix рекомендуются по умолчанию, тщательный скан решает сам.
     recommended: bool = True
+    classification: str = CLASS_SECURITY
+    review: bool = False
 
 
 @dataclass
@@ -148,6 +181,16 @@ def _merge_deep_findings(items: List[Finding],
             continue
         if _norm(item.title) in seen:
             continue
+        classification = getattr(item, 'classification', '')
+        if classification == getattr(deep, 'CLASS_REVIEW', 'review'):
+            classification, review = CLASS_SECURITY, True
+        elif classification not in (CLASS_THREAT, CLASS_SECURITY, CLASS_JUNK,
+                                    CLASS_SYSTEM):
+            classification, review = classify_finding(
+                item.category, item.title, item.kind or act.MANUAL,
+                manual=not bool(item.fix_line))
+        else:
+            review = classification == getattr(deep, 'CLASS_REVIEW', 'review')
         result.append(Finding(
             category=item.category,
             text=item.title,
@@ -157,6 +200,8 @@ def _merge_deep_findings(items: List[Finding],
             note=item.evidence,
             fix=item.fix_line,
             recommended=item.recommended,
+            classification=classification,
+            review=review,
         ))
         seen.add(_norm(item.title))
         if item.fix_line:
@@ -243,9 +288,15 @@ def findings(text: str) -> List[Finding]:
         if action.kind in _SKIP_KINDS:
             continue
         if action.kind == act.HOSTS:
+            classification, review = classify_finding('Hosts', stripped,
+                                                       action.kind)
             result.append(Finding('Hosts', stripped, action.kind,
-                                  act.KIND_LABELS[action.kind]))
+                                  act.KIND_LABELS[action.kind],
+                                  classification=classification,
+                                  review=review))
             continue
+        classification, review = classify_finding(
+            category, stripped, action.kind, manual=action.kind == act.MANUAL)
         result.append(Finding(
             category=category,
             text=stripped,
@@ -254,6 +305,8 @@ def findings(text: str) -> List[Finding]:
             manual=action.kind == act.MANUAL,
             note=action.manual_reason,
             recommended=recommended,
+            classification=classification,
+            review=review,
         ))
     return result
 

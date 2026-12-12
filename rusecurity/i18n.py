@@ -54,6 +54,36 @@ _TRANSLATIONS: Dict[str, str] = {
     'Задачи': 'Tasks',
     'Службы': 'Services',
     'Драйверы': 'Drivers',
+    'Перехваты': 'Hijacks',
+    'Быстрые проверки': 'Quick checks',
+    'Быстрые проверки: перехваты Winsock и URL-протоколов, '
+    'безопасный режим, KnownDLLs, кодеки, PUP-программы, битые '
+    'записи в списке программ и сетевые провайдеры. '
+    'Читают только реестр.':
+        'Quick checks: Winsock and URL protocol hijacks, safe mode, KnownDLLs, '
+        'codecs, PUP programs, broken program entries and network providers. '
+        'Registry reads only.',
+    'PUP-программы': 'PUP programs',
+    'Битые записи программ': 'Broken program entries',
+    'Провайдеры': 'Providers',
+    'Файлы System32': 'System32 files',
+    'Ограничения системы': 'System restrictions',
+    'Пустые записи программ': 'Empty program entries',
+    'Устаревшее ПО': 'Outdated software',
+    'Защита системы': 'System protection',
+    'Ассоциации файлов': 'File associations',
+    'Контроль учётных записей': 'User Account Control',
+    'Уязвимые драйверы': 'Vulnerable drivers',
+    'Остатки PUP': 'PUP leftovers',
+    'Подмена средств доступности': 'Accessibility tools hijack',
+    'Провайдеры AMSI': 'AMSI providers',
+    'Помощники netsh': 'netsh helpers',
+    'Автозапуск команд': 'Command autorun',
+    'App Paths': 'App Paths',
+    'Автозагрузка RunEx': 'RunEx autostart',
+    'Закрепление в .NET': '.NET persistence',
+    'Редкие точки закрепления': 'Rare persistence points',
+    'Ловушки автозапуска': 'Autorun traps',
     'Учётные записи': 'Accounts',
     'Центр безопасности': 'Security Center',
     'Программы': 'Programs',
@@ -302,6 +332,68 @@ _TRANSLATIONS: Dict[str, str] = {
     'Службы и драйверы': 'Services and drivers',
     'Файлы': 'Files',
     'Прочее': 'Other',
+    'Оценка': 'Assessment',
+    'Угроза': 'Threat',
+    'Проблема безопасности': 'Security issue',
+    'Мусор': 'Junk',
+    'Системная проблема': 'System problem',
+    'Требует проверки': 'Needs review',
+    'Класс: {assessment}\nСтатус: {status}\nОснование: {basis}':
+        'Class: {assessment}\nStatus: {status}\nBasis: {basis}',
+    'Класс: {assessment}': 'Class: {assessment}',
+    'Статус: {status}': 'Status: {status}',
+    'Основание: {basis}': 'Basis: {basis}',
+    'рекомендуется': 'recommended',
+    'требует решения пользователя': 'user decision required',
+    'эвристический или ручной анализ': 'heuristic or manual analysis',
+    'обнаружен признак вредоносной активности':
+        'a sign of malicious activity was detected',
+    'небезопасная системная настройка': 'insecure system setting',
+    'остаточная запись без рабочего объекта': 'orphaned record without a working object',
+    'системная запись с отсутствующим объектом': 'system record with a missing object',
+    'возможная неисправность Windows или программы':
+        'possible Windows or application malfunction',
+    'автоматическая классификация недостаточно уверена':
+        'automatic classification is not confident enough',
+    'Оценка находок:': 'Item assessment:',
+    'Перехват Winsock': 'Winsock hijack',
+    'URL-протоколы': 'URL protocols',
+    'Безопасный режим': 'Safe mode',
+    'Подмена системных DLL': 'System DLL substitution',
+    'Кодеки': 'Codecs',
+    'Что означают оценки?': 'What do the assessments mean?',
+    'Что означают оценки': 'What the assessments mean',
+    'Оценки находок': 'Item assessments',
+    'Понятно': 'Got it',
+    '{name}: {meaning}': '{name}: {meaning}',
+    'Оценка показывает, чем является найденный элемент: угрозой, '
+    'небезопасной настройкой, остаточной записью или сбоем системы. '
+    'Кнопка «Рекомендовано» отмечает только те элементы, которые '
+    'безопасно исправить автоматически.':
+        'The assessment tells what a found item is: a threat, an insecure '
+        'setting, an orphaned record or a system failure. “Recommended” marks '
+        'only the items that are safe to fix automatically.',
+    'Признаки вредоносной активности: вредоносное расширение, опасный домен '
+    'или подозрительная команда автозапуска. Проверьте элемент и удалите его.':
+        'Signs of malicious activity: a malicious extension, a dangerous domain '
+        'or a suspicious startup command. Review the item and remove it.',
+    'Опасная или ослабленная настройка Windows, браузера или брандмауэра. '
+    'Система работает, но защита снижена; исправление возвращает '
+    'безопасное значение.':
+        'A dangerous or weakened Windows, browser or firewall setting. The '
+        'system works, but protection is reduced; the fix restores a safe value.',
+    'Остаточная запись: ссылается на удалённый файл, задачу или программу. '
+    'Сама по себе не вредит, но засоряет систему и мешает диагностике.':
+        'An orphaned record that points to a deleted file, task or program. It '
+        'does no harm by itself but clutters the system and hinders diagnostics.',
+    'Сломанная служба, драйвер, ярлык или ассоциация. Может мешать работе '
+    'Windows и установленных программ.':
+        'A broken service, driver, shortcut or file association. It may disturb '
+        'Windows and installed programs.',
+    'Автоматическая оценка неуверенна или элемент исправляется только '
+    'вручную. Решение принимает пользователь.':
+        'The automatic assessment is not confident, or the item can only be '
+        'fixed manually. The decision is up to the user.',
 
     # --- виды действий фиксера -------------------------------------------
     'значения реестра': 'registry values',
@@ -581,7 +673,7 @@ _TRANSLATIONS: Dict[str, str] = {
         'SvcHost, legacy autostart, LSA, process modules, firewall, network, '
         'WMI subscriptions, environment variables and all tasks. '
         'The scan takes longer.',
-    'Тщательных находок: {count}': 'Thorough findings: {count}',
+    'Дополнительных находок: {count}': 'Additional findings: {count}',
     'Включите тщательное сканирование для проверки COM-перехватов, '
     'политик браузеров, ярлыков, SvcHost, процессов, BITS, расширений '
     'оболочки, свежих файлов, путей служб, поисковых движков, '

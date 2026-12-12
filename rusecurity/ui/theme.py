@@ -44,15 +44,28 @@ def _check_icon_path() -> str:
         return ''
 
 ACCENT = '#4C8DFF'
-ACCENT_HOVER = '#6BA0FF'
+ACCENT_HOVER = '#6FA6FF'
+ACCENT_VIOLET = '#8B5CF6'
 OK = '#22C55E'
 WARN = '#F59E0B'
-MUTED = '#8A93A6'
-BG = '#0E1116'
-CARD = '#161A22'
-CARD_ALT = '#1C212B'
-BORDER = '#252B38'
-TEXT = '#E6EAF2'
+MUTED = '#94A2BC'
+BG = '#0A0E15'
+BG_DEEP = '#070A10'
+CARD = '#151C29'
+CARD_ALT = '#1E2637'
+BORDER = '#2E3A52'
+BORDER_SOFT = '#222C3F'
+TEXT = '#EDF1F8'
+
+# Оценка находки → (фон, текст). Цвета насыщенные: плашка читается с первого
+# взгляда, а подпись остаётся видимой и без цвета.
+ASSESSMENT_COLORS = {
+    'Угроза': ('#E11D48', '#FFFFFF'),
+    'Проблема безопасности': ('#D97706', '#FFFFFF'),
+    'Мусор': ('#475569', '#FFFFFF'),
+    'Системная проблема': ('#7C3AED', '#FFFFFF'),
+    'Требует проверки': ('#0284C7', '#FFFFFF'),
+}
 
 STYLE = f"""
 QWidget {{
@@ -60,11 +73,23 @@ QWidget {{
     font-family: 'Segoe UI', 'Inter', sans-serif;
     font-size: 14px;
 }}
-QMainWindow, QDialog {{ background: {BG}; }}
+QMainWindow, QDialog {{
+    background: qradialgradient(cx:0.22, cy:0.0, radius:1.25,
+        fx:0.22, fy:0.0,
+        stop:0 #17253D, stop:0.42 {BG}, stop:1 {BG_DEEP});
+}}
 QStackedWidget {{ background: transparent; }}
 QFrame#Card {{
-    background: {CARD};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 #1E2940, stop:1 #111725);
     border: 1px solid {BORDER};
+    border-top: 1px solid #41537A;
+    border-radius: 16px;
+}}
+QFrame#CardAlt {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 #1A2231, stop:1 #141A26);
+    border: 1px solid {BORDER_SOFT};
     border-radius: 14px;
 }}
 QLabel#PageTitle {{ font-size: 26px; font-weight: 600; }}
@@ -78,7 +103,8 @@ QLabel#Path {{ color: {MUTED}; font-family: 'Cascadia Mono', 'Consolas', monospa
 QLabel#GroupCaption {{ color: {MUTED}; font-size: 12px; font-weight: 600; }}
 
 QFrame#Sidebar {{
-    background: #0B0E12;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 #0C1220, stop:1 #080B12);
     border-right: 1px solid {BORDER};
 }}
 QLabel#Logo {{ font-size: 19px; font-weight: 700; color: {TEXT}; }}
@@ -94,28 +120,61 @@ QPushButton#Nav {{
     font-size: 14px;
 }}
 QPushButton#Nav:hover {{ background: {CARD}; color: {TEXT}; }}
-QPushButton#Nav:checked {{ background: {CARD_ALT}; color: {TEXT}; font-weight: 600; }}
+QPushButton#Nav:checked {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 #263A5C, stop:1 #1B2437);
+    border-left: 3px solid {ACCENT};
+    color: {TEXT};
+    font-weight: 600;
+}}
 
 QPushButton#Primary {{
-    background: {ACCENT};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {ACCENT_HOVER}, stop:0.5 {ACCENT}, stop:1 #3B7BEA);
     border: none;
+    border-bottom: 2px solid #2A5FC0;
     border-radius: 10px;
-    padding: 11px 22px;
+    padding: 10px 22px;
     color: #04101F;
     font-weight: 600;
 }}
-QPushButton#Primary:hover {{ background: {ACCENT_HOVER}; }}
+QPushButton#Primary:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 #8FBBFF, stop:0.5 {ACCENT_HOVER}, stop:1 {ACCENT});
+}}
+QPushButton#Primary:pressed {{
+    background: #3576E6;
+    border-bottom: 1px solid #2A5FC0;
+    padding-top: 11px;
+}}
 QPushButton#Primary:disabled {{ background: {BORDER}; color: {MUTED}; }}
 
 QPushButton#Secondary {{
-    background: transparent;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 #1E2739, stop:1 #171E2B);
     border: 1px solid {BORDER};
     border-radius: 10px;
     padding: 10px 18px;
     color: {TEXT};
 }}
-QPushButton#Secondary:hover {{ border-color: {ACCENT}; color: {ACCENT}; }}
+QPushButton#Secondary:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 #26334B, stop:1 #1B2434);
+    border-color: {ACCENT};
+    color: #B9D3FF;
+}}
+QPushButton#Secondary:pressed {{ background: #141B27; }}
 QPushButton#Secondary:disabled {{ color: {MUTED}; border-color: {BORDER}; }}
+
+QPushButton#Link {{
+    background: transparent;
+    border: none;
+    padding: 2px 4px;
+    color: #8FB6FF;
+    font-size: 12px;
+    text-decoration: underline;
+}}
+QPushButton#Link:hover {{ color: #C3D8FF; }}
 
 QPushButton#Donate {{
     background: transparent;
@@ -181,35 +240,56 @@ QTableView::indicator:checked {{
 }}
 
 QProgressBar {{
-    background: {CARD_ALT};
-    border: none;
-    border-radius: 6px;
-    height: 8px;
+    background: #0C1220;
+    border: 1px solid {BORDER_SOFT};
+    border-radius: 7px;
+    height: 10px;
     text-align: center;
     color: transparent;
 }}
-QProgressBar::chunk {{ background: {ACCENT}; border-radius: 6px; }}
+QProgressBar::chunk {{
+    border-radius: 6px;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 {ACCENT}, stop:0.6 #6FA6FF, stop:1 {ACCENT_VIOLET});
+}}
+QProgressBar#Glow {{ background: transparent; border: none; }}
+
+QLabel#LegendChip {{
+    border-radius: 9px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 700;
+}}
+QLabel#LegendTitle {{
+    color: {MUTED};
+    font-size: 12px;
+    font-weight: 600;
+}}
 
 QTableWidget {{
-    background: {CARD};
-    alternate-background-color: {CARD_ALT};
+    background: #121826;
+    alternate-background-color: #161E2E;
     border: 1px solid {BORDER};
-    border-radius: 12px;
+    border-radius: 14px;
     gridline-color: transparent;
-    selection-background-color: #23324A;
+    selection-background-color: #24395C;
     selection-color: {TEXT};
 }}
 QHeaderView::section {{
-    background: {CARD_ALT};
-    color: {MUTED};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 #232D42, stop:1 #1A2232);
+    color: #A9B7D0;
     border: none;
+    border-bottom: 1px solid {BORDER};
+    border-right: 1px solid {BORDER_SOFT};
     padding: 9px 12px;
     font-size: 12px;
     font-weight: 600;
 }}
 QTableWidget::item {{ padding: 8px 12px; border: none; }}
-QTableWidget#Results {{ font-size: 13px; }}
-QTableWidget#Results::item {{ padding: 2px 8px; border: none; }}
+QTableWidget#Results {{ font-size: 12px; }}
+QTableWidget#Results::item {{ padding: 1px 6px; border: none; }}
+QTableWidget#Results::item:hover {{ background: #1E293D; }}
 
 QPlainTextEdit, QTextEdit {{
     background: #0B0E12;

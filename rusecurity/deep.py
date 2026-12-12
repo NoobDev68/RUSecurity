@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import time
@@ -38,6 +39,8 @@ _SUSPICIOUS = re.compile(
 _URL = re.compile(r'(?i)(?:https?://|www\.)\S+')
 _ROOT_EXT = {'.exe', '.scr', '.bat', '.cmd', '.com', '.pif', '.lnk', '.inf',
              '.vbs', '.js', '.jar'}
+_RECENT_EXT = {'.exe', '.scr', '.bat', '.cmd', '.com', '.pif', '.vbs', '.js',
+               '.hta', '.ps1', '.jse', '.wsf'}
 _BROWSERS = {'chrome.exe', 'msedge.exe', 'brave.exe', 'browser.exe',
              'firefox.exe', 'opera.exe', 'vivaldi.exe'}
 _POLICY_NAMES = {
@@ -106,6 +109,54 @@ _CREDENTIAL_BASES = (
 )
 _ENV_OVERRIDDEN = ('COMSPEC', 'WINDIR', 'SYSTEMROOT', 'SYSTEMDRIVE')
 
+# Стабильные значения, сохраняемые в ``rusecurity-deep.json``. Они не зависят
+# от GUI/analyzer, поэтому старые отчёты можно загружать отдельно.
+CLASS_THREAT = 'threat'
+CLASS_SECURITY = 'security'
+CLASS_JUNK = 'junk'
+CLASS_SYSTEM = 'system'
+CLASS_REVIEW = 'review'
+# Короткие имена входят в словарь сохраняемых классификаций.
+THREAT = CLASS_THREAT
+SECURITY = CLASS_SECURITY
+JUNK = CLASS_JUNK
+SYSTEM = CLASS_SYSTEM
+REVIEW = CLASS_REVIEW
+_CLASSIFICATIONS = frozenset({CLASS_THREAT, CLASS_SECURITY, CLASS_JUNK,
+                              CLASS_SYSTEM, CLASS_REVIEW})
+
+
+def classify_deep(category: str, title: str = '', evidence: str = '',
+                  kind: str = '', fix_line: str = '') -> str:
+    """Консервативно классифицировать находку по уже собранному тексту.
+
+    При слабых доказательствах используется ``review``: тщательная проверка
+    часто находит легитимные административные настройки.
+    """
+    value = ' '.join((str(category), str(title), str(evidence),
+                      str(fix_line))).casefold()
+    if any(marker in value for marker in (
+            'вредонос', 'malicious', 'hijack', 'adware', 'подозрительная команда',
+            'downloadstring', 'invoke-expression', 'frombase64',
+            'powershell -enc', 'wmic call create', 'runas /savecred',
+            'certutil -urlcache', 'mshta', 'wscript', 'rundll32')):
+        return CLASS_THREAT
+    if any(marker in value for marker in (
+            'нет файла', 'no file', 'отсутствует', 'orphan', 'осирот',
+            'мёртв', 'мертв', 'битый', 'missing')):
+        return CLASS_JUNK
+    if kind == act.MANUAL or not fix_line:
+        return CLASS_REVIEW
+    if kind in (act.SERVICE, act.SERVICE_QUOTE, act.SHORTCUT,
+                act.SHORTCUT_TARGET, act.SHORTCUT_CLEAN, act.FILE):
+        return CLASS_SYSTEM
+    if any(marker in value for marker in ('системн', 'system32', 'драйвер',
+                                          'служб', 'process', 'процесс', 'bcd')):
+        return CLASS_SYSTEM
+    if kind:
+        return CLASS_SECURITY
+    return CLASS_REVIEW
+
 
 @dataclass
 class DeepItem:
@@ -116,6 +167,15 @@ class DeepItem:
     kind: str = ''
     recommended: bool = False
     note: str = ''
+    classification: str = ''
+
+    def __post_init__(self) -> None:
+        # Старые конструкторы не передают класс — вывести его из доказательств.
+        # Допустимое значение из JSON при этом сохраняется.
+        if self.classification not in _CLASSIFICATIONS:
+            self.classification = classify_deep(
+                self.category, self.title, self.evidence, self.kind,
+                self.fix_line)
 
 
 def _resolved(path: Path) -> str:
@@ -139,7 +199,7 @@ def save(path: Path, report_path: Path, items: Sequence[DeepItem]) -> Path:
 def load(path: Path, report_path: Path) -> List[DeepItem]:
     try:
         data = json.loads(Path(path).read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+    except (OSError, UnicodeError, ValueError):
         return []
     if not isinstance(data, dict) or data.get('report') != _resolved(report_path):
         return []
@@ -154,13 +214,21 @@ def load(path: Path, report_path: Path) -> List[DeepItem]:
         title = item.get('title')
         if not isinstance(category, str) or not isinstance(title, str):
             continue
+        def text(name: str) -> str:
+            value = item.get(name, '')
+            return value if isinstance(value, str) else ''
+
+        recommended = item.get('recommended', False)
+        if not isinstance(recommended, (bool, int)):
+            recommended = False
+        classification = item.get('classification', '')
+        if not isinstance(classification, str):
+            classification = ''
         result.append(DeepItem(
             category=category, title=title,
-            evidence=str(item.get('evidence') or ''),
-            fix_line=str(item.get('fix_line') or ''),
-            kind=str(item.get('kind') or ''),
-            recommended=bool(item.get('recommended')),
-            note=str(item.get('note') or '')))
+            evidence=text('evidence'), fix_line=text('fix_line'),
+            kind=text('kind'), recommended=bool(recommended),
+            note=text('note'), classification=classification))
     return result
 
 
@@ -709,24 +777,30 @@ def _processes() -> List[DeepItem]:
 
 def _recent_files() -> List[DeepItem]:
     result: List[DeepItem] = []
-    cutoff = time.time() - 30 * 24 * 60 * 60
+    cutoff = time.time() - 7 * 24 * 60 * 60
     seen = set()
+    signatures = set()
     examined = 0
     roots = [os.environ.get(name, '') for name in
-             ('%TEMP%', '%APPDATA%', '%LOCALAPPDATA%', '%ProgramData%')]
+             ('TEMP', 'APPDATA', 'LOCALAPPDATA', 'ProgramData')]
     roots.append(str(Path(os.environ.get('USERPROFILE', '')) / 'Downloads'))
-    skip_dirs = {'cache', 'cache2', 'node_modules', 'winsxs', 'packages'}
+    skip_dirs = {'cache', 'cache2', 'node_modules', 'winsxs', 'packages',
+                 'site-packages', '.venv', 'venv', '__pycache__',
+                 'pytest-of-', 'pytest-current'}
     for root in roots:
         root = os.path.expandvars(root)
         if not root or not os.path.isdir(root):
             continue
         for folder, dirs, files in os.walk(root):
-            dirs[:] = [name for name in dirs if name.lower() not in skip_dirs]
+            dirs[:] = [name for name in dirs if name.lower() not in skip_dirs
+                       and not name.lower().startswith('pytest-')]
             for name in files:
-                if examined >= 20000 or len(result) >= 200:
+                if examined >= 20000 or len(result) >= 50:
                     return result
                 examined += 1
-                if os.path.splitext(name)[1].lower() not in _ROOT_EXT:
+                if os.path.splitext(name)[1].lower() not in _RECENT_EXT:
+                    continue
+                if name.casefold() == 'prefs.js':
                     continue
                 path = os.path.join(folder, name)
                 if path.lower() in seen:
@@ -736,8 +810,12 @@ def _recent_files() -> List[DeepItem]:
                     stat = os.stat(path)
                 except OSError:
                     continue
-                if stat.st_mtime < cutoff or stat.st_size > 100 * 1024 * 1024:
+                if stat.st_mtime < cutoff or stat.st_size > 50 * 1024 * 1024:
                     continue
+                signature = (name.casefold(), stat.st_size)
+                if signature in signatures:
+                    continue
+                signatures.add(signature)
                 if _signed(path):
                     continue
                 digest = _sha256(path) if stat.st_size <= 20 * 1024 * 1024 else ''
@@ -1250,7 +1328,7 @@ def _powershell_json(script: str, timeout: int = 90):
     """Вывод PowerShell-скрипта, разобранный как JSON (None при ошибке)."""
     try:
         completed = subprocess.run(
-            [winapi.system_tool('powershell.exe'), '-NoProfile',
+            [_resolve_tool('powershell.exe'), '-NoProfile',
              '-NonInteractive', '-Command', _PS_UTF8 + script],
             capture_output=True, timeout=timeout, creationflags=0x08000000)
     except (OSError, subprocess.SubprocessError):
@@ -1296,13 +1374,17 @@ def _in_system_dir(path: str) -> bool:
     lowered = path.lower()
     if lowered == root + '\\explorer.exe':
         return True
-    return lowered.startswith((root + '\\system32\\', root + '\\syswow64\\'))
+    return lowered.startswith((root + '\\system32\\', root + '\\syswow64\\',
+                               root + '\\systemapps\\'))
 
 
 def _in_system_or_program_files(path: str) -> bool:
     if _in_system_dir(path):
         return True
     lowered = path.lower()
+    # Короткие имена 8.3 (PROGRA~1) в реестре не разворачиваются без API.
+    if re.match(r'^[a-z]:\\progra~[123]\\', lowered):
+        return True
     for variable in ('%ProgramFiles%', '%ProgramFiles(x86)%'):
         root = os.path.expandvars(variable).lower().rstrip('\\')
         if not root or '%' in root:
@@ -1594,7 +1676,9 @@ def _firewall_rules() -> List[DeepItem]:
         "Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True "
         "-ErrorAction SilentlyContinue|ForEach-Object{"
         "$p=$apps[$_.InstanceID];if(-not $p){return};"
-        "[pscustomobject]@{Name=$_.Name;Display=$_.DisplayName;Program=$p}}|"
+        "[pscustomobject]@{Name=$_.Name;Display=$_.DisplayName;"
+        "Program=$p;Profile=[string]$_.Profile;"
+        "Source=[string]$_.PolicyStoreSource}}|"
         "ConvertTo-Json -Compress -Depth 3")
     result: List[DeepItem] = []
     seen = set()
@@ -1617,6 +1701,15 @@ def _firewall_rules() -> List[DeepItem]:
         flags = ['программа отсутствует'] if not exists else ['нет подписи']
         if _user_path(program):
             flags.append('пользовательский путь')
+        profile = str(entry.get('Profile') or '').strip()
+        if profile:
+            flags.append(f'профиль {profile}')
+        source = str(entry.get('Source') or '').strip()
+        if source:
+            origin = ('локальное правило' if source == 'PersistentStore'
+                      else ('групповая политика'
+                            if 'group' in source.casefold() else source))
+            flags.append(f'источник: {origin}')
         result.append(DeepItem(
             category='Сеть',
             title=f'Входящее правило: {display or name} → {_clip(program, 160)}',
@@ -1970,6 +2063,1090 @@ def _bcd_flags() -> List[DeepItem]:
     return result
 
 
+# --- перехваты: Winsock, URL-протоколы, SafeBoot, KnownDLLs, кодеки --------
+
+_WINSOCK_CATALOGS = (
+    r'SYSTEM\CurrentControlSet\Services\WinSock2\Parameters'
+    r'\Protocol_Catalog9\Catalog_Entries',
+    r'SYSTEM\CurrentControlSet\Services\WinSock2\Parameters'
+    r'\Protocol_Catalog9\Catalog_Entries64',
+    r'SYSTEM\CurrentControlSet\Services\WinSock2\Parameters'
+    r'\NameSpace_Catalog5\Catalog_Entries',
+    r'SYSTEM\CurrentControlSet\Services\WinSock2\Parameters'
+    r'\NameSpace_Catalog5\Catalog_Entries64',
+)
+_WINSOCK_PATH = re.compile(rb'[A-Za-z]:\\[^\x00]{2,240}?\.(?:dll|exe)',
+                           re.IGNORECASE)
+_URL_PROTOCOLS = ('http', 'https', 'ftp', 'mailto', 'ms-settings', 'ms-msdt',
+                  'search-ms', 'ms-search', 'ms-windows-store',
+                  'ms-appinstaller', 'ms-officecmd')
+_SHELL_EXECUTABLES = {'cmd.exe', 'powershell.exe', 'pwsh.exe', 'mshta.exe',
+                      'wscript.exe', 'cscript.exe', 'rundll32.exe',
+                      'regsvr32.exe'}
+_SAFE_BOOT = r'SYSTEM\CurrentControlSet\Control\SafeBoot'
+_KNOWN_DLLS = r'SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs'
+_DRIVERS32 = r'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Drivers32'
+_UNINSTALL_BASE = r'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+_UNINSTALL_X86 = r'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+_PUP_MARKERS = (
+    'conduit', 'opencandy', 'searchprotect', 'wajam', 'mywebsearch',
+    'babylon', 'relevantknowledge', 'slimware', 'sweetpacks',
+    'search engine', 'websearch', 'web search', 'search bar', 'toolbar',
+    'browser assistant', 'coupon', 'pc cleaner', 'registry cleaner',
+    'driver updater', 'system optimizer', 'clean master',
+)
+_SYSTEM32_EXT = {'.exe', '.sys', '.scr'}
+_RESTRICTION_KEYS = (
+    r'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System',
+    r'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer',
+    r'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\WinOldApp',
+    r'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\ActiveDesktop',
+    r'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Network',
+)
+# Значения, которых нет в POLICY_VALUES сканера: те уже ловит GenFix.
+_RESTRICTION_VALUES = {
+    'NoFolderOptions', 'NoRun', 'NoControlPanel', 'NoDesktop',
+    'NoViewContextMenu', 'NoTrayContextMenu', 'NoFileMenu', 'NoWinKeys',
+    'NoSecurityTab', 'NoPropertiesMyComputer', 'NoPropertiesRecycleBin',
+    'NoDispCPL', 'NoSetTaskbar', 'NoToolbarCustomize', 'NoBandCustomize',
+    'NoViewOnDrive', 'DisableMSI',
+}
+_EOL_MARKERS = (
+    ('adobe flash player', 'Flash Player снят с поддержки'),
+    ('adobe air', 'Adobe AIR снят с поддержки'),
+    ('microsoft silverlight', 'Silverlight снят с поддержки'),
+    ('java 7', 'Java 7 снята с поддержки'),
+    ('java(tm) 7', 'Java 7 снята с поддержки'),
+)
+_ASSOCIATION_EXPECTED = {
+    '.exe': 'exefile',
+    '.com': 'comfile',
+    '.bat': 'batfile',
+    '.cmd': 'cmdfile',
+    '.pif': 'piffile',
+    '.scr': 'scrfile',
+    '.reg': 'regfile',
+}
+# Известные уязвимые драйверы (BYOVD): подписаны, но дают ядру произвольный
+# доступ. Список по именам файлов, без хешей: имена стабильны.
+_VULNERABLE_DRIVERS = {
+    'dbutil_2_3.sys', 'gdrv.sys', 'gdrv2.sys', 'rtcore64.sys', 'winio.sys',
+    'winio64.sys', 'winio32.sys', 'inpoutx64.sys', 'inpout32.sys',
+    'speedfan.sys', 'msio64.sys', 'msio32.sys', 'asio64.sys', 'asio32.sys',
+    'atszio.sys', 'phymem.sys', 'hwinfo64.sys', 'hwinfo32.sys',
+}
+
+
+def _command_path(command: str) -> str:
+    """Первый файл из командной строки обработчика."""
+    text = command.strip()
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        candidate = text[1:end] if end > 0 else text[1:]
+    else:
+        # Путь без кавычек может содержать пробелы: режем по расширению.
+        match = re.search(r'(?i)\.(?:exe|cmd|bat|com)(?=\s|$)', text)
+        candidate = text[:match.end()] if match else text.split(' ', 1)[0]
+    return _expand(candidate)
+
+
+def _resolve_tool(path: str) -> str:
+    """Найти инструмент без пути: System32, каталог Windows, PATH."""
+    if '\\' in path or ':' in path:
+        return _expand(path)
+    for folder in (os.path.expandvars(r'%SystemRoot%\System32'),
+                   os.path.expandvars(r'%SystemRoot%')):
+        candidate = os.path.join(folder, path)
+        if os.path.isfile(candidate):
+            return candidate
+    return shutil.which(path) or path
+
+
+def _suspicious_file(path: str) -> str:
+    """Причина внимания к файлу; пустая строка — файл в порядке."""
+    if not path:
+        return ''
+    if not os.path.isfile(path):
+        return 'файл отсутствует'
+    if _user_path(path) or _temp_download_path(path):
+        return 'пользовательский путь'
+    if not _in_system_or_program_files(path):
+        return 'вне System32 и Program Files'
+    return ''
+
+
+def _winsock() -> List[DeepItem]:
+    """Провайдеры Winsock (LSP) вне системных каталогов."""
+    result: List[DeepItem] = []
+    seen = set()
+    for base in _WINSOCK_CATALOGS:
+        catalog = base.rsplit('\\', 2)[-2]
+        for name in winapi.enum_keys(winapi.HKLM, base):
+            key = f'{base}\\{name}'
+            raw = winapi.read_value(winapi.HKLM, key, 'LibraryPath')
+            if not isinstance(raw, str) or not raw.strip():
+                blob = winapi.read_value(winapi.HKLM, key, 'PackedCatalogItem')
+                match = (_WINSOCK_PATH.search(blob)
+                         if isinstance(blob, bytes) else None)
+                raw = match.group(0).decode('latin-1', 'replace') if match else ''
+            path = _expand(raw)
+            if not path.lower().endswith(('.dll', '.exe')):
+                continue
+            marker = path.lower()
+            if marker in seen:
+                continue
+            seen.add(marker)
+            problem = _suspicious_file(path)
+            if not problem:
+                continue
+            result.append(DeepItem(
+                category='Перехват Winsock',
+                title=f'{path}',
+                evidence=f'{problem}; каталог {catalog}',
+                kind=act.MANUAL, recommended=False,
+                note='Провайдер Winsock перехватывает сетевой трафик. Сброс — '
+                     'netsh winsock reset: он ломает VPN и LSP антивирусов, '
+                     'поэтому только вручную'))
+    return result
+
+
+def _url_protocols() -> List[DeepItem]:
+    """Обработчики URL-протоколов, запускающие неожиданную программу."""
+    result: List[DeepItem] = []
+    for hive, hive_name in ((winapi.HKLM, 'HKLM'), (winapi.HKCU, 'HKCU')):
+        for protocol in _URL_PROTOCOLS:
+            key = f'SOFTWARE\\Classes\\{protocol}\\shell\\open\\command'
+            command = winapi.read_value(hive, key, '')
+            if not isinstance(command, str) or not command.strip():
+                continue
+            path = _command_path(command)
+            executable = os.path.basename(path).casefold()
+            problem = _suspicious_file(path)
+            if not problem and executable in _SHELL_EXECUTABLES:
+                problem = 'запускает командную оболочку'
+            if not problem and _SUSPICIOUS.search(command):
+                problem = 'необычная команда'
+            if not problem:
+                continue
+            fix_line = ''
+            note = 'Обработчик протокола изменён; восстановите его вручную'
+            kind = act.MANUAL
+            recommended = False
+            if hive_name == 'HKCU':
+                fix_line = f'RegKey: HKCU\\SOFTWARE\\Classes\\{protocol}'
+                kind = act.REG_KEY
+                recommended = True
+                note = ('Удаляется пользовательское переопределение протокола; '
+                        'системный обработчик остаётся')
+            result.append(DeepItem(
+                category='URL-протоколы',
+                title=f'{protocol} ({hive_name}): {_clip(command, 220)}',
+                evidence=problem, fix_line=fix_line, kind=kind,
+                recommended=recommended, note=note))
+    return result
+
+
+def _safe_boot() -> List[DeepItem]:
+    """Разделы и оболочка безопасного режима."""
+    result: List[DeepItem] = []
+    for mode in ('Minimal', 'Network'):
+        entries = winapi.enum_keys(winapi.HKLM, f'{_SAFE_BOOT}\\{mode}')
+        if not any(name.casefold() == 'base' for name in entries):
+            result.append(DeepItem(
+                category='Безопасный режим',
+                title=f'SafeBoot\\{mode}: нет ключа Base',
+                evidence=f'подключей: {len(entries)}',
+                kind=act.MANUAL, recommended=False,
+                note='Раздел безопасного режима урезан или удалён; '
+                     'восстанавливается вручную'))
+    shell = winapi.read_value(winapi.HKLM, _SAFE_BOOT, 'AlternateShell')
+    if isinstance(shell, str) and shell.strip() and \
+            shell.strip().casefold() != 'cmd.exe':
+        result.append(DeepItem(
+            category='Безопасный режим',
+            title=f'AlternateShell = {_clip(shell, 200)}',
+            evidence='оболочка безопасного режима изменена',
+            fix_line='Reg: reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control'
+                     '\\SafeBoot" /v "AlternateShell" /t REG_SZ '
+                     '/d "cmd.exe" /f',
+            kind=act.REG_SET, recommended=True,
+            note='Стандартная оболочка безопасного режима — cmd.exe'))
+    return result
+
+
+def _known_dlls() -> List[DeepItem]:
+    """Значения KnownDLLs с путём или без существующего файла."""
+    result: List[DeepItem] = []
+    for name, value in winapi.read_values(winapi.HKLM, _KNOWN_DLLS).items():
+        if not isinstance(value, str) or not value.strip():
+            continue
+        text = value.strip()
+        # Обычное значение — только имя DLL; путь здесь нетипичен. Отсутствие
+        # имени в System32 не признак подмены: часть DLL (ARM-эмуляция)
+        # подгружается по требованию.
+        if '\\' not in text and ':' not in text:
+            continue
+        result.append(DeepItem(
+            category='Подмена системных DLL',
+            title=f'KnownDLLs: {name} = {_clip(text, 200)}',
+            evidence='значение содержит путь вместо имени DLL',
+            fix_line=f'HKLM\\{_KNOWN_DLLS}: [{name}] {text}',
+            kind=act.REG_VALUE, recommended=False,
+            note='Удаление значения возвращает стандартную загрузку DLL'))
+    return result
+
+
+def _codecs() -> List[DeepItem]:
+    """Кодеки Drivers32 вне системных каталогов."""
+    result: List[DeepItem] = []
+    system32 = os.path.expandvars(r'%SystemRoot%\System32')
+    for view in (winapi.VIEW_64, winapi.VIEW_32):
+        for name, value in winapi.read_values(winapi.HKLM, _DRIVERS32,
+                                              view).items():
+            if not isinstance(value, str) or not value.strip():
+                continue
+            text = value.strip()
+            # Кодек, записанный одним именем, ищется в System32 и является
+            # нормой; проверяем только явные пути, которые можно проверить.
+            if '\\' not in text and ':' not in text:
+                continue
+            path = _expand(text)
+            if path.lower().startswith(system32.lower() + '\\'):
+                continue
+            problem = _suspicious_file(path)
+            if not problem:
+                continue
+            result.append(DeepItem(
+                category='Кодеки',
+                title=f'{name} = {_clip(text, 200)}',
+                evidence=problem,
+                fix_line=(f'HKLM\\{_DRIVERS32}: [{name}] {text}'
+                          if view == winapi.VIEW_64 else ''),
+                kind=act.REG_VALUE if view == winapi.VIEW_64 else act.MANUAL,
+                recommended=False,
+                note=('Удаление значения отключает кодек; 32-битный раздел '
+                      'правится только вручную' if view == winapi.VIEW_32 else
+                      'Удаление значения обратимо')))
+    return result
+
+
+def _uninstall_sources(users: Sequence[str] = ()) -> List[Tuple[int, str, str, int]]:
+    """Ключи Uninstall: HKLM (64/32) и профили пользователей."""
+    sources = [
+        (winapi.HKLM, _UNINSTALL_BASE,
+         r'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+         winapi.VIEW_64),
+        (winapi.HKLM, _UNINSTALL_BASE,
+         r'HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
+         winapi.VIEW_32),
+    ]
+    if users:
+        for sid in users:
+            sources.append((
+                winapi.HKU,
+                rf'{sid}\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+                rf'HKU\{sid}\Software\Microsoft\Windows\CurrentVersion'
+                r'\Uninstall', winapi.VIEW_64))
+    else:
+        sources.append((winapi.HKCU, _UNINSTALL_BASE,
+                        r'HKCU\Software\Microsoft\Windows\CurrentVersion'
+                        r'\Uninstall', winapi.VIEW_64))
+    return sources
+
+
+def _pup_programs(users: Sequence[str] = ()) -> List[DeepItem]:
+    """Имена программ, задач и служб, совпадающие с известным adware/PUP."""
+    result: List[DeepItem] = []
+    seen = set()
+
+    def flag(kind: str, name: str, publisher: str = '') -> None:
+        if not name:
+            return
+        if 'microsoft' in publisher.casefold():
+            return
+        lowered = name.casefold()
+        if not any(marker in lowered for marker in _PUP_MARKERS):
+            return
+        marker = (kind, lowered)
+        if marker in seen:
+            return
+        seen.add(marker)
+        result.append(DeepItem(
+            category='PUP-программы', title=f'{kind}: {name}',
+            evidence='имя совпадает с известным adware/PUP',
+            kind=act.MANUAL, recommended=False,
+            note='Удаляйте штатным деинсталлятором: программы и задачи '
+                 'автоматически не удаляются'))
+
+    for root, base, _fix, view in _uninstall_sources(users):
+        for key in winapi.enum_keys(root, base, view):
+            path = f'{base}\\{key}'
+            display = winapi.read_value(root, path, 'DisplayName', view)
+            publisher = winapi.read_value(root, path, 'Publisher', view) or ''
+            if isinstance(display, str):
+                flag('Программа', display, publisher)
+
+    tasks = (r'SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+             r'\Schedule\TaskCache\Tree')
+
+    def walk(base: str, depth: int) -> None:
+        for name in winapi.enum_keys(winapi.HKLM, base):
+            flag('Задача', name)
+            if depth < 2:
+                walk(f'{base}\\{name}', depth + 1)
+
+    walk(tasks, 0)
+
+    services = r'SYSTEM\CurrentControlSet\Services'
+    for name in winapi.enum_keys(winapi.HKLM, services):
+        display = winapi.read_value(winapi.HKLM, f'{services}\\{name}',
+                                    'DisplayName')
+        if isinstance(display, str):
+            flag('Служба', display)
+    return result
+
+
+def _broken_uninstall(users: Sequence[str] = ()) -> List[DeepItem]:
+    """Записи в списке программ без рабочего деинсталлятора и папки."""
+    result: List[DeepItem] = []
+    for root, base, fix_base, view in _uninstall_sources(users):
+        for key in winapi.enum_keys(root, base, view):
+            path = f'{base}\\{key}'
+            display = winapi.read_value(root, path, 'DisplayName', view)
+            if not isinstance(display, str) or not display.strip():
+                continue
+            if winapi.read_value(root, path, 'SystemComponent', view) == 1:
+                continue
+            if winapi.read_value(root, path, 'ParentKeyName', view):
+                continue
+            uninstall = winapi.read_value(root, path, 'UninstallString', view)
+            location = winapi.read_value(root, path, 'InstallLocation', view)
+            has_uninstall = isinstance(uninstall, str) and bool(uninstall.strip())
+            has_location = isinstance(location, str) and bool(location.strip())
+            if not has_uninstall and not has_location:
+                # Компоненты драйверов и обновления живут без деинсталлятора:
+                # проверять нечего, это не мусор.
+                continue
+            location_ok = (isinstance(location, str) and bool(location.strip())
+                           and os.path.isdir(_expand(location)))
+            uninstall_ok = False
+            if isinstance(uninstall, str) and uninstall.strip():
+                target = _command_path(uninstall)
+                if target:
+                    target = _resolve_tool(target)
+                uninstall_ok = bool(target) and os.path.isfile(target)
+            if uninstall_ok or location_ok:
+                continue
+            result.append(DeepItem(
+                category='Битые записи программ',
+                title=f'{display} ({fix_base}\\{key})',
+                evidence='нет рабочего UninstallString и InstallLocation',
+                fix_line=f'RegKey: {fix_base}\\{key}', kind=act.REG_KEY,
+                recommended=False,
+                note='Удаляется только запись в списке программ; файлы '
+                     'программы остаются на диске'))
+    return result
+
+
+def _providers() -> List[DeepItem]:
+    """Провайдеры сети, мониторы печати и провайдеры времени."""
+    result: List[DeepItem] = []
+    system32 = os.path.expandvars(r'%SystemRoot%\System32')
+
+    def check(category: str, title: str, value: str) -> None:
+        text = _expand(value)
+        path = text if ('\\' in text or ':' in text) else \
+            os.path.join(system32, text)
+        problem = _suspicious_file(path)
+        if not problem:
+            return
+        result.append(DeepItem(
+            category=category, title=title, evidence=problem,
+            kind=act.MANUAL, recommended=False,
+            note='Отключение провайдера может нарушить сеть или печать; '
+                 'правьте вручную'))
+
+    order = winapi.read_value(
+        winapi.HKLM, r'SYSTEM\CurrentControlSet\Control\NetworkProvider'
+                     r'\Order', 'ProviderOrder')
+    if isinstance(order, str):
+        # ProviderOrder — имена провайдеров; DLL лежит в их ключе NetworkProvider.
+        for name in order.split(','):
+            name = name.strip()
+            if not name:
+                continue
+            key = (r'SYSTEM\CurrentControlSet\Services'
+                   f'\\{name}\\NetworkProvider')
+            path = winapi.read_value(winapi.HKLM, key, 'ProviderPath')
+            if isinstance(path, str) and path.strip():
+                check('Провайдеры', f'NetworkProvider {name}: {path}', path)
+
+    monitors = (r'SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+                r'\Print\Monitors')
+    for name in winapi.enum_keys(winapi.HKLM, monitors):
+        driver = winapi.read_value(winapi.HKLM, f'{monitors}\\{name}',
+                                   'Driver')
+        if isinstance(driver, str) and driver.strip():
+            check('Провайдеры', f'Монитор печати {name}: {driver}', driver)
+
+    time_providers = (r'SYSTEM\CurrentControlSet\Services\W32Time'
+                      r'\TimeProviders')
+    for name in winapi.enum_keys(winapi.HKLM, time_providers):
+        dll = winapi.read_value(winapi.HKLM, f'{time_providers}\\{name}',
+                                'DllName')
+        if isinstance(dll, str) and dll.strip():
+            check('Провайдеры', f'Провайдер времени {name}: {dll}', dll)
+    return result
+
+
+def _system32_files(root: Optional[Path] = None) -> List[DeepItem]:
+    """Свежие неподписанные исполняемые файлы в System32."""
+    result: List[DeepItem] = []
+    root = (Path(root) if root is not None else
+            Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32')
+    if not root.is_dir():
+        return result
+    cutoff = time.time() - 30 * 24 * 60 * 60
+    examined = 0
+    verified = 0
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return result
+    for entry in entries:
+        if examined >= 20000 or verified >= 150 or len(result) >= 50:
+            break
+        if os.path.splitext(entry.name)[1].lower() not in _SYSTEM32_EXT:
+            continue
+        try:
+            if not entry.is_file():
+                continue
+            stat = entry.stat()
+        except OSError:
+            continue
+        examined += 1
+        if stat.st_mtime < cutoff:
+            continue
+        verified += 1
+        if _signed(entry.path):
+            continue
+        result.append(DeepItem(
+            category='Файлы System32', title=entry.path,
+            evidence='недавний файл без цифровой подписи',
+            kind=act.MANUAL, recommended=False,
+            note='Системные файлы не удаляются автоматически: проверьте '
+                 'происхождение файла'))
+    return result
+
+
+def _restrictions() -> List[DeepItem]:
+    """Ограничительные политики, которыми малварь блокирует инструменты."""
+    result: List[DeepItem] = []
+    for hive, hive_name in ((winapi.HKLM, 'HKLM'), (winapi.HKCU, 'HKCU')):
+        for base in _RESTRICTION_KEYS:
+            for name, value in winapi.read_values(hive, base).items():
+                if name not in _RESTRICTION_VALUES:
+                    continue
+                if isinstance(value, int) and value == 0:
+                    continue
+                result.append(DeepItem(
+                    category='Ограничения системы',
+                    title=f'{hive_name}\\{base}: [{name}] {value}',
+                    evidence='ограничение включено',
+                    fix_line=f'{hive_name}\\{base}: [{name}] {value}',
+                    kind=act.REG_VALUE, recommended=True,
+                    note='Удаление значения возвращает стандартное поведение'))
+        explorer = (r'SOFTWARE\Microsoft\Windows\CurrentVersion'
+                    r'\Policies\Explorer')
+        for list_name in ('RestrictRun', 'DisallowRun'):
+            key = f'{explorer}\\{list_name}'
+            values = winapi.read_values(hive, key)
+            if not values:
+                continue
+            names = ', '.join(str(item) for item in values.values())
+            result.append(DeepItem(
+                category='Ограничения системы',
+                title=f'{hive_name}\\{key}: {_clip(names, 200)}',
+                evidence='список запрещённых к запуску программ',
+                fix_line=f'RegKey: {hive_name}\\{key}',
+                kind=act.REG_KEY, recommended=False,
+                note='Проверьте список: удаление ключа разрешит запуск этих '
+                     'программ'))
+    return result
+
+
+def _empty_uninstall_keys(users: Sequence[str] = ()) -> List[DeepItem]:
+    """Ключи Uninstall без значений и подключей — следы удалённых программ."""
+    result: List[DeepItem] = []
+    for root, base, fix_base, view in _uninstall_sources(users):
+        for key in winapi.enum_keys(root, base, view):
+            # Пустые ключи с именами вроде AddressBook/IE40 — стандартные
+            # разделы Windows; мусор — это записи установленных программ (GUID).
+            if not re.fullmatch(r'\{[0-9A-Fa-f-]+\}', key):
+                continue
+            if winapi.read_values(root, f'{base}\\{key}', view):
+                continue
+            if winapi.enum_keys(root, f'{base}\\{key}', view):
+                continue
+            result.append(DeepItem(
+                category='Пустые записи программ',
+                title=f'{fix_base}\\{key}',
+                evidence='ключ без значений и подключей',
+                fix_line=f'RegKey: {fix_base}\\{key}', kind=act.REG_KEY,
+                recommended=False,
+                note='Пустой ключ в списке программ; удаление обратимо'))
+    return result
+
+
+def _hidden_accounts() -> List[DeepItem]:
+    """Учётные записи, скрытые из экрана входа."""
+    base = (r'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+            r'\SpecialAccounts\UserList')
+    result: List[DeepItem] = []
+    system_names = {'defaultaccount', 'wdagutilityaccount'}
+    for name, value in winapi.read_values(winapi.HKLM, base).items():
+        if not isinstance(value, int) or value != 0:
+            continue
+        if name.casefold() in system_names:
+            continue
+        result.append(DeepItem(
+            category='Учётные записи',
+            title=f'Скрыта учётная запись: {name}',
+            evidence='SpecialAccounts\\UserList = 0',
+            fix_line=f'HKLM\\{base}: [{name}] 0', kind=act.REG_VALUE,
+            recommended=False,
+            note='Учётная запись скрыта с экрана входа; удаление значения '
+                 'вернёт её в список'))
+    return result
+
+
+def _eol_software(users: Sequence[str] = ()) -> List[DeepItem]:
+    """Установленные программы, снятые с поддержки."""
+    result: List[DeepItem] = []
+    seen = set()
+    for root, base, _fix, view in _uninstall_sources(users):
+        for key in winapi.enum_keys(root, base, view):
+            display = winapi.read_value(root, f'{base}\\{key}', 'DisplayName',
+                                        view)
+            if not isinstance(display, str):
+                continue
+            lowered = display.casefold()
+            for marker, reason in _EOL_MARKERS:
+                if marker not in lowered:
+                    continue
+                if display.casefold() in seen:
+                    break
+                seen.add(display.casefold())
+                result.append(DeepItem(
+                    category='Устаревшее ПО', title=display, evidence=reason,
+                    kind=act.MANUAL, recommended=False,
+                    note='Удалите программу штатным деинсталлятором или '
+                         'обновите её'))
+                break
+    return result
+
+
+def _security_services() -> List[DeepItem]:
+    """Отключённые службы защиты и политика отключения Defender."""
+    result: List[DeepItem] = []
+    services = r'SYSTEM\CurrentControlSet\Services'
+    checks = (
+        ('mpssvc', 'Брандмауэр Windows', True),
+        ('WinDefend', 'Microsoft Defender', False),
+    )
+    for name, label, fixable in checks:
+        start = winapi.read_value(winapi.HKLM, f'{services}\\{name}', 'Start')
+        if start != 4:
+            continue
+        result.append(DeepItem(
+            category='Защита системы',
+            title=f'Служба «{label}» отключена ({name})',
+            evidence='Start = 4',
+            fix_line=(f'Reg: reg add "HKLM\\{services}\\{name}" /v "Start" '
+                      '/t REG_DWORD /d "2" /f' if fixable else ''),
+            kind=act.REG_SET if fixable else act.MANUAL,
+            recommended=fixable,
+            note=('Включение службы восстанавливает фильтрацию трафика' if fixable
+                  else 'Defender мог быть отключён сторонним антивирусом — '
+                       'проверьте, есть ли другая защита')))
+    policy = r'SOFTWARE\Policies\Microsoft\Windows Defender'
+    value = winapi.read_value(winapi.HKLM, policy, 'DisableAntiSpyware')
+    if isinstance(value, int) and value == 1:
+        result.append(DeepItem(
+            category='Защита системы',
+            title='Defender отключён политикой DisableAntiSpyware',
+            evidence='HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender',
+            fix_line=f'HKLM\\{policy}: [DisableAntiSpyware] 1',
+            kind=act.REG_VALUE, recommended=False,
+            note='Часто это делает сторонний антивирус; удаление значения '
+                 'вернёт Defender, если другого антивируса нет'))
+    return result
+
+
+def _associations() -> List[DeepItem]:
+    """Подмена ProgID и обработчика для исполняемых расширений."""
+    result: List[DeepItem] = []
+    classes = r'SOFTWARE\Classes'
+    system32 = os.path.expandvars(r'%SystemRoot%\System32')
+    for ext, expected in _ASSOCIATION_EXPECTED.items():
+        key = f'{classes}\\{ext}'
+        current = winapi.read_value(winapi.HKLM, key, '')
+        problems: List[str] = []
+        if not isinstance(current, str) or not current.strip():
+            problems.append('ProgID не задан')
+            current = ''
+        elif current.casefold() != expected.casefold():
+            problems.append(f'ProgID «{current}» вместо «{expected}»')
+        if current:
+            command = winapi.read_value(
+                winapi.HKLM,
+                f'{classes}\\{current}\\shell\\open\\command', '')
+            if isinstance(command, str) and command.strip():
+                if '%1' not in command:
+                    problems.append('команда не передаёт %1')
+                elif not command.lstrip('"').startswith('%1'):
+                    path = _command_path(command)
+                    if path:
+                        path = _resolve_tool(path)
+                    if path and (_user_path(path) or _temp_download_path(path)
+                                 or not os.path.isfile(path)):
+                        problems.append('обработчик вне системы или отсутствует')
+        if not problems:
+            continue
+        fix_line = ''
+        kind = act.MANUAL
+        recommended = False
+        note = 'Проверьте ассоциацию вручную: «Параметры» → «Приложения по ' \
+               'умолчанию»'
+        if isinstance(current, str) and current.casefold() != expected.casefold():
+            fix_line = (f'Reg: reg add "HKLM\\{key}" /v "" /t REG_SZ '
+                        f'/d "{expected}" /f')
+            kind = act.REG_SET
+            recommended = True
+            note = 'Возвращается стандартный обработчик расширения'
+        result.append(DeepItem(
+            category='Ассоциации файлов', title=f'{ext}: {"; ".join(problems)}',
+            evidence='ассоциация изменена', fix_line=fix_line, kind=kind,
+            recommended=recommended, note=note))
+    return result
+
+
+def _vulnerable_drivers() -> List[DeepItem]:
+    """Драйверы из списка известных уязвимых (BYOVD)."""
+    result: List[DeepItem] = []
+    services = r'SYSTEM\CurrentControlSet\Services'
+    for name in winapi.enum_keys(winapi.HKLM, services):
+        key = f'{services}\\{name}'
+        image = winapi.read_value(winapi.HKLM, key, 'ImagePath')
+        if not isinstance(image, str) or not image.strip():
+            continue
+        base = os.path.basename(_expand(image)).casefold()
+        if base not in _VULNERABLE_DRIVERS:
+            continue
+        start = winapi.read_value(winapi.HKLM, key, 'Start')
+        result.append(DeepItem(
+            category='Уязвимые драйверы',
+            title=f'{name}: {_clip(image, 220)}',
+            evidence='известный уязвимый драйвер (BYOVD)',
+            kind=act.MANUAL, recommended=False,
+            note=('Обновите или удалите программу, которой принадлежит драйвер. '
+                  f'Служба: Start={start}')))
+    return result
+
+
+def _pup_leftovers() -> List[DeepItem]:
+    """Папки с adware-именами в пользовательских каталогах."""
+    result: List[DeepItem] = []
+    seen = set()
+    roots = [os.environ.get(name, '') for name in
+             ('ProgramData', 'LOCALAPPDATA', 'APPDATA', 'TEMP')]
+    for root in roots:
+        root = os.path.expandvars(root)
+        if not root or not os.path.isdir(root):
+            continue
+        try:
+            entries = list(os.scandir(root))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if not entry.is_dir():
+                    continue
+            except OSError:
+                continue
+            lowered = entry.name.casefold()
+            if not any(marker in lowered for marker in _PUP_MARKERS):
+                continue
+            marker = entry.path.casefold()
+            if marker in seen:
+                continue
+            seen.add(marker)
+            result.append(DeepItem(
+                category='Остатки PUP', title=entry.path,
+                evidence='папка с adware-именем',
+                kind=act.MANUAL, recommended=False,
+                note='Проверьте папку вручную: в ней могут быть данные '
+                     'установленной программы'))
+    return result
+
+
+_ACCESSIBILITY_TOOLS = ('sethc.exe', 'utilman.exe', 'osk.exe', 'magnify.exe',
+                        'narrator.exe')
+_DOUBLE_EXT = re.compile(
+    r'(?i)\.(?:pdf|docx?|xlsx?|pptx?|jpe?g|png|gif|txt|zip|rar|7z|mp3|mp4)'
+    r'\.(?:exe|scr|bat|cmd|com|pif|lnk|js|vbs|hta|ps1)$')
+
+
+def _accessibility_backdoor() -> List[DeepItem]:
+    """Подмена средств доступности: бэкдор с экрана входа."""
+    result: List[DeepItem] = []
+    ifeo = (r'SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+            r'\Image File Execution Options')
+    system32 = os.path.expandvars(r'%SystemRoot%\System32')
+    for name in _ACCESSIBILITY_TOOLS:
+        debugger = winapi.read_value(winapi.HKLM, f'{ifeo}\\{name}', 'Debugger')
+        if isinstance(debugger, str) and debugger.strip():
+            result.append(DeepItem(
+                category='Подмена средств доступности',
+                title=f'{name}: Debugger={_clip(debugger, 200)}',
+                evidence='средство доступности запускает другую программу',
+                fix_line=f'RegKey: HKLM\\{ifeo}\\{name}',
+                kind=act.REG_KEY, recommended=True,
+                note='Удаление ключа возвращает стандартное средство '
+                     'доступности'))
+        path = os.path.join(system32, name)
+        if os.path.isfile(path) and not _signed(path):
+            result.append(DeepItem(
+                category='Подмена средств доступности',
+                title=f'{path}: файл без цифровой подписи',
+                evidence='системный файл заменён',
+                kind=act.MANUAL, recommended=False,
+                note='Проверьте файл: подмена sethc/utilman даёт вход в систему '
+                     'в обход пароля'))
+    return result
+
+
+def _amsi_providers() -> List[DeepItem]:
+    """Провайдеры AMSI вне системных каталогов."""
+    result: List[DeepItem] = []
+    base = r'SOFTWARE\Microsoft\AMSI\Providers'
+    for guid in winapi.enum_keys(winapi.HKLM, base):
+        key = f'SOFTWARE\\Classes\\CLSID\\{guid}\\InprocServer32'
+        dll = winapi.read_value(winapi.HKLM, key, '')
+        if not isinstance(dll, str) or not dll.strip():
+            continue
+        path = _expand(dll)
+        if '\\windows defender\\' in path.casefold() or _signed(path):
+            # Штатный провайдер Defender подписан и лежит в ProgramData.
+            continue
+        problem = _suspicious_file(path)
+        if not problem:
+            continue
+        result.append(DeepItem(
+            category='Провайдеры AMSI',
+            title=f'{guid}: {_clip(dll, 220)}',
+            evidence=problem, kind=act.MANUAL, recommended=False,
+            note='Провайдер AMSI подключается к сканированию скриптов; '
+                 'посторонний провайдер может его отключать'))
+    return result
+
+
+def _netsh_helpers() -> List[DeepItem]:
+    """DLL-помощники netsh."""
+    result: List[DeepItem] = []
+    base = r'SOFTWARE\Microsoft\NetSh'
+    for name, value in winapi.read_values(winapi.HKLM, base).items():
+        if not isinstance(value, str) or not value.strip():
+            continue
+        problem = _suspicious_file(_resolve_tool(value))
+        if not problem:
+            continue
+        result.append(DeepItem(
+            category='Помощники netsh',
+            title=f'{name}: {_clip(value, 220)}',
+            evidence=problem, kind=act.MANUAL, recommended=False,
+            note='DLL загружается при каждом запуске netsh.exe'))
+    return result
+
+
+def _command_autorun() -> List[DeepItem]:
+    """AutoRun командной строки."""
+    result: List[DeepItem] = []
+    key = r'Software\Microsoft\Command Processor'
+    for hive, hive_name in ((winapi.HKLM, 'HKLM'), (winapi.HKCU, 'HKCU')):
+        value = winapi.read_value(hive, key, 'AutoRun')
+        if not isinstance(value, str) or not value.strip():
+            continue
+        result.append(DeepItem(
+            category='Автозапуск команд',
+            title=f'{hive_name}: {_clip(value, 220)}',
+            evidence='AutoRun выполняется при каждом запуске cmd.exe',
+            fix_line=f'{hive_name}\\{key}: [AutoRun] {value}',
+            kind=act.REG_VALUE, recommended=False,
+            note='Удаление значения возвращает обычный запуск cmd.exe'))
+    return result
+
+
+def _app_paths() -> List[DeepItem]:
+    """Подмена обработчиков в App Paths."""
+    result: List[DeepItem] = []
+    base = r'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths'
+    for name in winapi.enum_keys(winapi.HKLM, base):
+        value = winapi.read_value(winapi.HKLM, f'{base}\\{name}', '')
+        if not isinstance(value, str) or not value.strip():
+            continue
+        problem = _suspicious_file(_expand(value))
+        if not problem:
+            continue
+        result.append(DeepItem(
+            category='App Paths',
+            title=f'{name}: {_clip(value, 220)}',
+            evidence=problem, kind=act.MANUAL, recommended=False,
+            note='App Paths подменяет программу, которую запускают по имени'))
+    return result
+
+
+def _run_ex_keys() -> List[DeepItem]:
+    """RunEx и RunOnceEx — отдельные ключи автозапуска."""
+    result: List[DeepItem] = []
+    base = r'SOFTWARE\Microsoft\Windows\CurrentVersion'
+    for sub in ('RunEx', 'RunOnceEx'):
+        key = f'{base}\\{sub}'
+        for name, value in winapi.read_values(winapi.HKLM, key).items():
+            if not isinstance(value, str) or not value.strip():
+                continue
+            result.append(DeepItem(
+                category='Автозагрузка RunEx',
+                title=f'{sub}: [{name}] {_clip(value, 200)}',
+                evidence='запись автозапуска в ключе RunEx/RunOnceEx',
+                fix_line=f'HKLM\\{key}: [{name}] {value}',
+                kind=act.REG_VALUE, recommended=False,
+                note='Удаление значения обратимо'))
+    return result
+
+
+def _dotnet_startup_hooks() -> List[DeepItem]:
+    """Переменная DOTNET_STARTUP_HOOKS."""
+    result: List[DeepItem] = []
+    for hive, hive_name in ((winapi.HKLM, 'HKLM'), (winapi.HKCU, 'HKCU')):
+        value = winapi.read_value(hive, r'Environment', 'DOTNET_STARTUP_HOOKS')
+        if not isinstance(value, str) or not value.strip():
+            continue
+        result.append(DeepItem(
+            category='Закрепление в .NET',
+            title=f'{hive_name}: {_clip(value, 220)}',
+            evidence='DOTNET_STARTUP_HOOKS загружает DLL в .NET-процессы',
+            fix_line=f'{hive_name}\\Environment: [DOTNET_STARTUP_HOOKS] {value}',
+            kind=act.REG_VALUE, recommended=False,
+            note='Удаление переменной обратимо'))
+    return result
+
+
+def _defender_status() -> List[DeepItem]:
+    """Tamper Protection и возраст сигнатур Defender."""
+    data = _powershell_json(
+        'Get-MpComputerStatus | Select-Object IsTamperProtected,'
+        'RealTimeProtectionEnabled,AntivirusSignatureAge | ConvertTo-Json',
+        timeout=30)
+    if not isinstance(data, dict):
+        return []
+    result: List[DeepItem] = []
+    if data.get('IsTamperProtected') is False:
+        result.append(DeepItem(
+            category='Защита системы',
+            title='Defender: Tamper Protection выключен',
+            evidence='IsTamperProtected = False',
+            kind=act.MANUAL, recommended=False,
+            note='Без защиты от изменений сторонняя программа может отключить '
+                 'Defender'))
+    age = data.get('AntivirusSignatureAge')
+    if isinstance(age, int) and age > 7:
+        result.append(DeepItem(
+            category='Защита системы',
+            title=f'Defender: сигнатуры старше {age} дн.',
+            evidence='AntivirusSignatureAge',
+            kind=act.MANUAL, recommended=False,
+            note='Обновите определения в Центре обновления Windows'))
+    if data.get('RealTimeProtectionEnabled') is False:
+        result.append(DeepItem(
+            category='Защита системы',
+            title='Defender: защита в реальном времени выключена',
+            evidence='RealTimeProtectionEnabled = False',
+            kind=act.MANUAL, recommended=False,
+            note='Если установлен сторонний антивирус, это нормально'))
+    return result
+
+
+_RARE_POINTS = (
+    (r'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows', 'Load',
+     'Загрузка оболочки'),
+    (r'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon', 'MPNotify',
+     'MPNotify'),
+    (r'SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services',
+     'InitialProgram', 'InitialProgram RDP'),
+    (r'SYSTEM\CurrentControlSet\Control\Terminal Server\Wds\rdpwd',
+     'StartupPrograms', 'StartupPrograms RDP'),
+    (r'SYSTEM\CurrentControlSet\Control\BootVerificationProgram', 'ImagePath',
+     'BootVerificationProgram'),
+    (r'SYSTEM\CurrentControlSet\Control\Session Manager', 'PlatformExecute',
+     'PlatformExecute'),
+    (r'SOFTWARE\Microsoft\Windows\Windows Error Reporting', 'Debugger',
+     'WER Debugger'),
+    (r'SOFTWARE\Microsoft\Windows\Windows Error Reporting\Hangs',
+     'ReflectDebugger', 'WER ReflectDebugger'),
+    (r'SOFTWARE\Microsoft\Windows NT\CurrentVersion\AeDebug', 'Debugger',
+     'AeDebug'),
+    (r'SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags'
+     r'\TelemetryController', 'Command', 'TelemetryController'),
+    (r'SYSTEM\CurrentControlSet\Services\DNS\Parameters',
+     'ServerLevelPluginDll', 'DNS plugin'),
+)
+
+
+def _rare_persistence() -> List[DeepItem]:
+    """Редкие точки закрепления из списка PersistenceSniper."""
+    result: List[DeepItem] = []
+    for path, name, label in _RARE_POINTS:
+        value = winapi.read_value(winapi.HKLM, path, name)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        # Значение может быть списком команд через запятую или точку с запятой.
+        parts = re.split(r'[,;]', value) if any(sep in value for sep in ',;') \
+            else [value]
+        problem = ''
+        for part in parts:
+            part = part.strip()
+            if not part:
+                continue
+            problem = _suspicious_file(_resolve_tool(_command_path(part)))
+            if problem:
+                break
+        if not problem:
+            continue
+        result.append(DeepItem(
+            category='Редкие точки закрепления',
+            title=f'{label}: {_clip(value, 220)}',
+            evidence=problem, kind=act.MANUAL, recommended=False,
+            note='Проверьте значение вручную: точка используется редко и '
+                 'обычно пуста'))
+    gpo = (r'SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+           r'\Winlogon\GPExtensions')
+    for guid in winapi.enum_keys(winapi.HKLM, gpo):
+        dll = winapi.read_value(winapi.HKLM, f'{gpo}\\{guid}', 'DllName')
+        if not isinstance(dll, str) or not dll.strip():
+            continue
+        problem = _suspicious_file(_resolve_tool(_expand(dll)))
+        if not problem:
+            continue
+        result.append(DeepItem(
+            category='Редкие точки закрепления',
+            title=f'GPO Extensions {guid}: {_clip(dll, 220)}',
+            evidence=problem, kind=act.MANUAL, recommended=False,
+            note='DLL загружается службой групповых политик'))
+    return result
+
+
+def _motw_url(path: str) -> str:
+    """URL из Zone.Identifier, если файл скачан из интернета."""
+    try:
+        with open(path + ':Zone.Identifier', 'r', encoding='utf-8',
+                  errors='replace') as handle:
+            text = handle.read(4000)
+    except OSError:
+        return ''
+    if 'ZoneId=3' not in text:
+        return ''
+    match = re.search(r'HostUrl=(\S+)', text)
+    return match.group(1) if match else 'отметка интернета'
+
+
+def _autorun_traps(ctx: ScanContext) -> List[DeepItem]:
+    """Двойные расширения, RTL и отметка интернета в записях автозапуска."""
+    result: List[DeepItem] = []
+    seen = set()
+    sources = [
+        ('HKLM', winapi.HKLM,
+         r'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', winapi.VIEW_64),
+        ('HKLM-x32', winapi.HKLM,
+         r'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', winapi.VIEW_32),
+        ('HKCU', winapi.HKCU,
+         r'Software\Microsoft\Windows\CurrentVersion\Run', winapi.VIEW_64),
+    ]
+    for sid in ctx.users():
+        sources.append((
+            rf'HKU\{sid}', winapi.HKU,
+            rf'{sid}\Software\Microsoft\Windows\CurrentVersion\Run',
+            winapi.VIEW_64))
+    for label, hive, base, view in sources:
+        for name, value in winapi.read_values(hive, base, view).items():
+            if not isinstance(value, str) or not value.strip():
+                continue
+            path = _command_path(value)
+            if not path:
+                continue
+            marker = path.casefold()
+            if marker in seen:
+                continue
+            seen.add(marker)
+            problems: List[str] = []
+            if _DOUBLE_EXT.search(os.path.basename(path)):
+                problems.append('двойное расширение')
+            if '\u202e' in value:
+                problems.append('RTL-переопределение имени')
+            url = _motw_url(path)
+            if url:
+                problems.append(f'скачан из интернета: {url}')
+            if not problems:
+                continue
+            result.append(DeepItem(
+                category='Ловушки автозапуска',
+                title=f'{label}: [{name}] {_clip(value, 200)}',
+                evidence='; '.join(problems),
+                kind=act.MANUAL, recommended=False,
+                note='Проверьте запись: имя или происхождение файла обманчивы'))
+    return result
+
+
+# Быстрые проверки: только чтение реестра, без обхода файловой системы. Идут в
+# стандартном сканировании, отдельной галочкой «Быстрые проверки».
+# Третий элемент кортежа: принимает ли проверка список профилей пользователей.
+QUICK_CHECKS = (
+    ('Быстро: Winsock', _winsock, False),
+    ('Быстро: URL-протоколы', _url_protocols, False),
+    ('Быстро: безопасный режим', _safe_boot, False),
+    ('Быстро: KnownDLLs', _known_dlls, False),
+    ('Быстро: кодеки', _codecs, False),
+    ('Быстро: PUP-программы', _pup_programs, True),
+    ('Быстро: битые записи программ', _broken_uninstall, True),
+    ('Быстро: провайдеры', _providers, False),
+    ('Быстро: ограничения системы', _restrictions, False),
+    ('Быстро: пустые записи программ', _empty_uninstall_keys, True),
+    ('Быстро: скрытые учётные записи', _hidden_accounts, False),
+    ('Быстро: устаревшее ПО', _eol_software, True),
+    ('Быстро: службы защиты', _security_services, False),
+    ('Быстро: уязвимые драйверы', _vulnerable_drivers, False),
+    ('Быстро: средства доступности', _accessibility_backdoor, False),
+    ('Быстро: провайдеры AMSI', _amsi_providers, False),
+    ('Быстро: помощники netsh', _netsh_helpers, False),
+    ('Быстро: AutoRun командной строки', _command_autorun, False),
+    ('Быстро: App Paths', _app_paths, False),
+    ('Быстро: RunEx', _run_ex_keys, False),
+    ('Быстро: .NET startup hooks', _dotnet_startup_hooks, False),
+    ('Быстро: состояние Defender', _defender_status, False),
+)
+
+
+def collect_quick(users: Sequence[str] = ()) -> List[DeepItem]:
+    """Проверки без тщательного сканирования; users — профили для Uninstall."""
+    result: List[DeepItem] = []
+    for label, check, with_users in QUICK_CHECKS:
+        try:
+            result.extend(check(users) if with_users else check())
+        except Exception as exc:  # noqa: BLE001 - один раздел не должен рвать скан
+            log.warning('Проверка «%s» не выполнена: %s', label, exc)
+    return result
+
+
 def collect(ctx: ScanContext) -> List[DeepItem]:
     """Собрать дополнительные записи для тщательного режима."""
     result: List[DeepItem] = []
@@ -2009,6 +3186,12 @@ def collect(ctx: ScanContext) -> List[DeepItem]:
         ('Тщательно: автовход', lambda _ctx: _autologon()),
         ('Тщательно: профили PowerShell', _ps_profiles),
         ('Тщательно: BCD-флаги', lambda _ctx: _bcd_flags()),
+        ('Тщательно: файлы System32', lambda _ctx: _system32_files()),
+        ('Тщательно: ассоциации файлов', lambda _ctx: _associations()),
+        ('Тщательно: остатки PUP', lambda _ctx: _pup_leftovers()),
+        ('Тщательно: редкие точки закрепления',
+         lambda _ctx: _rare_persistence()),
+        ('Тщательно: ловушки автозапуска', _autorun_traps),
     )
     for label, check in checks:
         ctx.step(label)
