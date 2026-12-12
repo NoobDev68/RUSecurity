@@ -1,6 +1,6 @@
 # RUSecurity
 
-**Русский** · [English](README.en.md)
+**English** · [Русский](README.ru.md)
 
 [![tests](https://github.com/NoobDev68/RUSecurity/actions/workflows/tests.yml/badge.svg)](https://github.com/NoobDev68/RUSecurity/actions/workflows/tests.yml)
 ![Windows 10/11](https://img.shields.io/badge/Windows-10%2F11-0078D4?logo=windows&logoColor=white)
@@ -8,104 +8,102 @@
 ![PySide6](https://img.shields.io/badge/PySide6-6.12-41CD52?logo=qt&logoColor=white)
 ![License MIT](https://img.shields.io/badge/license-MIT-green)
 
-Портативный сканер и чистильщик Windows с графическим интерфейсом. Находит
-подозрительные записи автозагрузки, задачи, службы, драйверы, правила
-брандмауэра, расширения и настройки браузеров, проблемы с hosts и политиками,
-проверяет параметры безопасности системы — и исправляет выбранное **с бэкапом,
-карантином и возможностью отката**.
+A portable Windows scanner and cleaner with a graphical interface. It finds
+suspicious autostart entries, scheduled tasks, services, drivers, firewall
+rules, browser extensions and settings, hosts and policy issues, audits security
+settings — and fixes what you select **with backups, quarantine and rollback**.
 
-Один файл, без установки и без записей в реестр: отчёты, настройки и резервные
-копии лежат рядом с программой в папке `Reports\`.
+One file, no installation, no registry writes: reports, settings and backups
+live next to the program in the `Reports\` folder.
 
-[**Скачать RUSecurity.exe**](https://github.com/NoobDev68/RUSecurity/releases/latest) ·
-[**Отблагодарить автора**](https://pay.cloudtips.ru/p/a87b504b) ·
-[**Я на Boosty**](https://boosty.to/threer)
+[**Download RUSecurity.exe**](https://github.com/NoobDev68/RUSecurity/releases/latest) ·
+[**Donate**](https://pay.cloudtips.ru/p/a87b504b) ·
+[**Boosty**](https://boosty.to/threer)
 
-![Логотип RUSecurity](assets/rusecurity-logo.png)
+![RUSecurity logo](assets/rusecurity-logo.png)
 
-## Возможности
+## Features
 
-- **Сканер системы** — процессы, автозагрузка (`Run`, `Winlogon`, Active Setup,
-  папки Startup, `MountPoints2`, политики, `AppInit_DLLs`, IFEO), службы и
-  драйверы, задачи планировщика, браузеры (профили, расширения, поиск, домашние
-  страницы), hosts, брандмауэр, пользовательские CLSID, точки восстановления,
-  потоки NTFS, подписи системных файлов (SigCheck), BCD, ассоциации файлов.
-- **Тщательное сканирование** — отдельный режим для глубокой проверки:
-  риск-оценка автозагрузки, Winlogon/Active Setup/AppInit/IFEO, COM-перехват
-  (HKCU и HKLM), политики и права расширений браузеров, ярлыки с рекламным URL,
-  `SvcHost`/`ServiceDll`, процессы из пользовательских папок, BITS-задания,
-  расширения оболочки, свежие файлы, некавыченные пути служб, поисковые движки
-  `Web Data`, Native Messaging, исключения Defender, сетевые соединения,
-  DNS/прокси/WinHTTP, метаданные задач, корни дисков и все задачи планировщика,
-  включая `\Microsoft\Windows`. Дополнительно проверяются устаревшие точки
-  автозагрузки (`AppCertDlls`, `Winlogon\Notify`, `SilentProcessExit`,
-  `BootExecute`), пакеты LSA и поставщики учётных данных, подпись и права папки
-  у двоичных файлов служб, DLL вне системных каталогов в процессах, входящие
-  правила брандмауэра, слушающие порты, маршруты по умолчанию, WMI-подписки и
-  переопределённые пользователем переменные окружения. В этот же режим входят
-  логон-скрипты (`UserInitMprLogonScript`), экранная заставка, отложенные
-  файловые операции (`PendingFileRenameOperations`), автоматический вход и
-  пароль в открытом виде, профили PowerShell с подозрительными командами и
-  ослабляющие защиту флаги BCD.
-- **Анализ и список найденного** — каждая запись показывается с категорией,
-  действием и полным путём; рядом галочка, кнопки «Рекомендовано» и «Исправить».
-  Работают поиск, фильтр по категориям и фильтр «Только новые» (находки,
-  которых не было в прошлом скане), контекстное меню («открыть папку»,
-  Regedit, копировать путь) и исключения «больше не показывать».
-- **Предпросмотр исправления** — перед изменениями показывается план: какие
-  действия будут выполнены, что уже не найдено и что останется вручную.
-- **Отмена скана** — долгую проверку можно остановить кнопкой «Остановить».
-- **Экспорт** — сводка в Markdown или ZIP с отчётами и журналами для поддержки.
-- **Проверка безопасности** — отдельный аудит параметров Windows: LSA/NTLM
-  (включая ограничение и журнал входящего NTLM), WDigest, RDP, SMB, LLMNR,
-  профили брандмауэра, журналирование PowerShell, журнал Security,
-  автообновление, исключения Defender, защита от нежелательных программ (PUA)
-  и правила сокращения направлений атак (ASR). У каждого пункта описаны польза,
-  возможные минусы и способ исправления.
-- **Исправление с обратимостью** — точка восстановления, резервные копии веток
-  реестра, карантин файлов, журнал исправления.
-- **Откат** — в «Журнале» можно вернуть любое исправление целиком: файлы, ветки
-  реестра, hosts.
-- **Карантин** — вернуть выбранные объекты, удалить их навсегда или очистить
-  карантин.
-- **Журнал** — время запуска, найденные элементы, что удалено, ошибки и где
-  лежат бэкапы.
-- Тёмная тема; русский и английский интерфейс переключается на лету, без
-  перезапуска программы.
+- **System scanner** — processes, autostart (`Run`, `Winlogon`, Active Setup,
+  Startup folders, `MountPoints2`, policies, `AppInit_DLLs`, IFEO), services and
+  drivers, scheduled tasks, browsers (profiles, extensions, search engines, home
+  pages), hosts, firewall, per-user CLSIDs, restore points, NTFS streams,
+  signatures of system files (SigCheck), BCD, file associations.
+- **Thorough scan** — a separate deep mode: autostart risk scoring,
+  Winlogon/Active Setup/AppInit/IFEO, COM hijacking (HKCU and HKLM), browser
+  extension policies and permissions, shortcuts with ad URLs,
+  `SvcHost`/`ServiceDll`, processes from user folders, BITS jobs, shell
+  extensions, recent files, unquoted service paths, `Web Data` search engines,
+  Native Messaging, Defender exclusions, network connections,
+  DNS/proxy/WinHTTP, task metadata, drive roots and every scheduled task,
+  including `\Microsoft\Windows`. It also checks legacy autostart points
+  (`AppCertDlls`, `Winlogon\Notify`, `SilentProcessExit`, `BootExecute`), LSA
+  packages and credential providers, signatures and folder ACLs of service
+  binaries, DLLs outside system folders in running processes, inbound firewall
+  rules, listening ports, default routes, WMI subscriptions and user-overridden
+  environment variables. The same mode covers logon scripts
+  (`UserInitMprLogonScript`), the screen saver, pending file operations
+  (`PendingFileRenameOperations`), automatic logon with a plaintext password,
+  PowerShell profiles with suspicious commands and BCD flags that weaken
+  protection.
+- **Analysis and findings list** — every entry is shown with its category,
+  action and full path, with a checkbox and the "Recommended" and "Fix" buttons.
+  Search, a category filter and the "Only new" filter (findings that were not
+  present in the previous scan) are available, along with a context menu ("open
+  folder", Regedit, copy path) and "don't show again" exclusions.
+- **Fix preview** — before any change you see the plan: what will be done, what
+  is already gone and what stays manual.
+- **Cancel a scan** — a long scan can be stopped with the "Stop" button.
+- **Export** — a Markdown summary or a ZIP with reports and logs for support.
+- **Security check** — a separate audit of Windows settings: LSA/NTLM
+  (including inbound NTLM restriction and logging), WDigest, RDP, SMB, LLMNR,
+  firewall profiles, PowerShell logging, the Security log, auto-update, Defender
+  exclusions, potentially unwanted applications (PUA) and attack surface
+  reduction (ASR) rules. Every item explains the benefit, possible downsides and
+  how to fix it.
+- **Reversible fixes** — a restore point, registry key backups, file quarantine
+  and a fix log.
+- **Rollback** — any fix can be reverted as a whole from the "Log" page: files,
+  registry keys, hosts.
+- **Quarantine** — restore selected objects, delete them permanently or clear
+  the quarantine.
+- **Log** — start time, found items, what was removed, errors and where the
+  backups are.
+- Dark theme; the Russian and English UI switch on the fly, without a restart.
 
-![Главное окно](https://github.com/user-attachments/assets/c5462ce9-5d73-41a3-9fbf-e33144343b13)
+![Main window](https://github.com/user-attachments/assets/c5462ce9-5d73-41a3-9fbf-e33144343b13)
 
-## Скачать и запустить
+## Download and run
 
-1. Скачать `RUSecurity.exe` из [последнего релиза](https://github.com/NoobDev68/RUSecurity/releases/latest).
-2. Запустить: Windows запросит права администратора — без них недоступны BCD,
-   часть служб и журналы.
-3. Нажать «Сканировать», посмотреть найденное, при необходимости снять галочки
-   и нажать «Исправить». Кнопка «Сканировать снова» на экране результатов
-   запускает повторное сканирование, не уходя со страницы.
+1. Download `RUSecurity.exe` from the [latest release](https://github.com/NoobDev68/RUSecurity/releases/latest).
+2. Run it: Windows will ask for administrator rights — BCD, some services and
+   event logs are unavailable without them.
+3. Click "Scan", review the findings, clear the checkboxes you disagree with and
+   click "Fix". The "Scan again" button on the results screen rescans without
+   leaving the page.
 
-Сборка не подписана, поэтому SmartScreen может предупредить — «Подробнее» →
-«Выполнить в любом случае».
+The build is not code-signed, so SmartScreen may warn — click "More info" →
+"Run anyway".
 
-## Запуск из исходников
+## Running from source
 
-Нужны Windows 10/11 и Python 3.11+.
+Windows 10/11 and Python 3.11+ are required.
 
 ```powershell
 python -m pip install -r requirements.txt
 
-python -m rusecurity              # интерфейс
-python -m rusecurity scan         # сканирование, отчёты в Reports\
-python -m rusecurity scan --deep  # тщательный скан, +rusecurity-deep.json
+python -m rusecurity              # GUI
+python -m rusecurity scan         # scan, reports in Reports\
+python -m rusecurity scan --deep  # thorough scan, +rusecurity-deep.json
 python -m rusecurity analyze Reports\rusecurity-report.txt -o Reports\rusecurity-fix.txt
 python -m rusecurity apply Reports\rusecurity-fix.txt --dry-run
-python -m rusecurity hardening    # проверка безопасности из консоли
-python -m rusecurity restore Reports\Backups\<дата>
+python -m rusecurity hardening    # security check from the console
+python -m rusecurity restore Reports\Backups\<date>
 ```
 
-Интерфейс — PySide6; лаунчер для исходников — `Запустить RUSecurity.bat`.
+The interface is PySide6; the launcher for source runs is `Запустить RUSecurity.bat`.
 
-## Сборка exe
+## Building the exe
 
 ```powershell
 python -m pip install -r requirements-dev.txt
@@ -115,83 +113,83 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin `
   --distpath dist --workpath build --specpath build RUSecurity.py
 ```
 
-Путь к ассетам абсолютный: при `--specpath build` относительные пути
-`--add-data` считаются от каталога spec, а не от корня проекта.
+The asset path is absolute on purpose: with `--specpath build`, relative
+`--add-data` paths are resolved from the spec directory, not from the project
+root.
 
-`--add-data` кладёт логотип и иконку окна внутрь exe; без него в сайдбаре
-останется текстовая надпись вместо логотипа.
+`--add-data` embeds the logo and the window icon into the exe; without it the
+sidebar falls back to a text label instead of the logo.
 
-Если `--clean` падает с `PermissionError` на `build\...`, значит у каталога
-остался атрибут «только чтение»: выполните `attrib -R build /S /D` и повторите
-сборку.
+If `--clean` fails with `PermissionError` on `build\...`, the folder still has
+the read-only attribute: run `attrib -R build /S /D` and build again.
 
-## Проверка безопасности
+## Security check
 
-Отдельный раздел приложения: сверяет параметры Windows с рекомендуемыми
-значениями и показывает только отклонения. Исправление идёт через общий
-механизм — с бэкапом ветки реестра и точкой восстановления, поэтому любой пункт
-можно откатить. Для проверок, которые нельзя безопасно исправить автоматически
-(включённый RDP, ограничение исходящего NTLM, подменённый сервер обновлений),
-показываются инструкция в интерфейсе Windows и готовая команда PowerShell.
+A separate section of the application: it compares Windows settings with
+recommended values and shows only deviations. Fixes go through the common
+mechanism — with a registry key backup and a restore point — so any item can be
+rolled back. For checks that cannot be fixed automatically in a safe way
+(enabled RDP, outbound NTLM restriction, a substituted update server), the app
+shows the path in the Windows UI and a ready-to-run PowerShell command.
 
-## Требования
+## Requirements
 
 - Windows 10/11.
-- Права администратора (exe запрашивает их сам через UAC).
-- Для исходников — Python 3.11+ и PySide6 для интерфейса.
+- Administrator rights (the exe requests them itself through UAC).
+- For source runs — Python 3.11+ and PySide6 for the interface.
 
-## Тесты
+## Tests
 
 ```powershell
 python -m pytest tests -v
 ```
 
-Покрыты парсер отчётов, детекторы, формат списка исправлений, фиксер
-(реестр, файлы, карантин, откат), проверка безопасности, правки браузерных
-настроек и связка «сканер → анализ → исправление».
+Covered: the report parser, detectors, the fixlist format, the fixer (registry,
+files, quarantine, rollback), the security check, browser setting edits and the
+scanner → analysis → fix pipeline.
 
-## Структура
+## Structure
 
-- `RUSecurity.py` — точка входа.
-- `rusecurity/` — приложение.
-  - `core/winapi.py` — реестр, подпись и версия файла, ярлыки, процессы;
-  - `core/sections/` — сбор данных по разделам;
-  - `core/scanner.py` — сборка отчёта;
-  - `core/hardening.py` — правила проверки безопасности;
-  - `analyzer.py` — анализ и список исправлений;
-  - `fixer/` — выполнение исправлений, бэкапы, карантин, откат, правка
-    браузерных профилей;
-  - `journal.py` — журнал действий (`Reports\rusecurity-journal.txt`);
-  - `ui/` — окно, страницы сканирования, проверки безопасности, карантина и журнала.
-- `GenFix.py` — движок детекции и сборки списка исправлений.
-- `assets/` — логотип и иконка.
-- `docs/` — скриншоты.
-- `tests/` — тесты.
+- `RUSecurity.py` — entry point.
+- `rusecurity/` — the application.
+  - `core/winapi.py` — registry, file signature and version, shortcuts, processes;
+  - `core/sections/` — data collection per section;
+  - `core/scanner.py` — report assembly;
+  - `core/hardening.py` — security check rules;
+  - `analyzer.py` — analysis and the fixlist;
+  - `fixer/` — applying fixes, backups, quarantine, rollback, browser profile
+    edits;
+  - `journal.py` — action log (`Reports\rusecurity-journal.txt`);
+  - `ui/` — the window and the scan, security check, quarantine and log pages.
+- `GenFix.py` — the detection engine and fixlist builder.
+- `assets/` — logo and icon.
+- `docs/` — screenshots.
+- `tests/` — tests.
 
-## Ограничения
+## Limitations
 
-- Детекция эвристическая: возможны ложные срабатывания и пропуски, особенно на
-  самописных службах и нестандартных путях.
-- «Тщательное сканирование» добавляет эвристики по подписи и пути. Политики
-  браузеров могут быть корпоративными, а COM-переопределения — легитимными;
-  такие находки не попадают в «Рекомендовано» и требуют ручной проверки.
-- Эвристические находки обычного анализа (подозрительные задачи и пути,
-  вендорские драйверы без подписи, записи с одной лишь меткой «ВНИМАНИЕ»)
-  показываются в секциях «(эвристика)» и «Требуют проверки» — кнопка
-  «Рекомендовано» их не отмечает.
-- Правки браузерных настроек не удаляют поисковый движок из списка
-  Chrome/Edge, а только сбрасывают выбор и домашнюю страницу.
-- Для исправлений, затрагивающих службы и драйверы, может потребоваться
-  перезагрузка — программа предложит её после исправления.
+- Detection is heuristic: false positives and misses are possible, especially on
+  custom services and non-standard paths.
+- "Thorough scan" adds heuristics based on signatures and paths. Browser
+  policies may be corporate and COM overrides may be legitimate; such findings
+  are not selected by "Recommended" and require manual review.
+- Heuristic findings of the regular analysis (suspicious tasks and paths, vendor
+  drivers without a signature, entries with only an "ATTENTION" marker) are
+  shown in the "(heuristic)" and "Needs review" sections — the "Recommended"
+  button does not select them.
+- Browser setting fixes do not remove the search engine from the Chrome/Edge
+  list; they only reset the selection and the home page.
+- Fixes that touch services and drivers may require a restart — the program
+  offers it after fixing.
 
-## Поддержать проект
+## Support the project
 
-Программа бесплатная и портативная. Если она помогла — можно отблагодарить
-автора через CloudTips: [**Отблагодарить автора**](https://pay.cloudtips.ru/p/a87b504b).
+The program is free and portable. If it helped, you can thank the author via
+CloudTips: [**Donate**](https://pay.cloudtips.ru/p/a87b504b).
 
-[**Я на Boosty**](https://boosty.to/threer).
+[**Boosty**](https://boosty.to/threer).
 
-## Лицензия
+## License
 
-MIT — см. [LICENSE](LICENSE). Программа поставляется как есть, без гарантий:
-решения об удалении системных записей принимает пользователь.
+MIT — see [LICENSE](LICENSE). The program is provided as is, without warranty:
+the decision to remove system entries is made by the user.
