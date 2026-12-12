@@ -819,13 +819,20 @@ def _recent_files() -> List[DeepItem]:
                 if _signed(path):
                     continue
                 digest = _sha256(path) if stat.st_size <= 20 * 1024 * 1024 else ''
+                changed = f'{datetime.fromtimestamp(stat.st_mtime):%d.%m.%Y}'
+                size_text = (f'{stat.st_size / 1024:.0f} КБ'
+                             if stat.st_size >= 1024
+                             else f'{stat.st_size} байт')
                 result.append(DeepItem(
-                    category='Свежие файлы', title=path,
-                    evidence=(f'{datetime.fromtimestamp(stat.st_mtime):%Y-%m-%d}, '
-                              f'{stat.st_size} байт'
+                    category='Свежие файлы',
+                    title=f'{path} ({changed}, {size_text}, без подписи)',
+                    evidence=(f'{changed}, {stat.st_size} байт'
                               + (f', sha256: {digest[:16]}…' if digest else '')),
                     fix_line=path, kind=act.FILE, recommended=False,
-                    note='Новый неподписанный файл в пользовательской папке'))
+                    classification=CLASS_REVIEW,
+                    note='Неподписанный файл появился за последние 7 дней '
+                         'в пользовательской папке. Проверьте, чем он создан: '
+                         'установщик, скрипт или загрузка из интернета'))
     return result
 
 
@@ -984,21 +991,41 @@ def _native_hosts() -> List[DeepItem]:
 
 
 def _bits_jobs() -> List[DeepItem]:
-    script = ('Get-BitsTransfer -AllUsers | Select-Object DisplayName,JobId,'
-              'State,TransferType,Owner | ConvertTo-Json -Compress')
+    script = ('Get-BitsTransfer -AllUsers | ForEach-Object {'
+              '[pscustomobject]@{DisplayName=$_.DisplayName;'
+              'JobId=$_.JobId;State=$_.State;TransferType=$_.TransferType;'
+              'Owner=$_.Owner;CreationTime=$_.CreationTime;'
+              'Url=($_.FileList | Select-Object -First 1 '
+              '-ExpandProperty RemoteName)}} | ConvertTo-Json -Compress')
     result: List[DeepItem] = []
     for item in _json_list(_powershell_json(script)):
         job = str(item.get('DisplayName') or item.get('JobId') or '').strip()
         if not job:
             continue
-        evidence = ', '.join(
-            str(item.get(key)) for key in ('State', 'TransferType', 'Owner')
-            if item.get(key))
+        url = str(item.get('Url') or '').strip()
+        host = urlparse(url).hostname or ''
+        parts = [str(item[key]) for key in ('State', 'TransferType', 'Owner')
+                 if item.get(key)]
+        created = str(item.get('CreationTime') or '').strip()
+        if created:
+            parts.append(f'создано {created[:16]}')
+        if host:
+            parts.append(f'домен {host}')
+        trusted = any(token in host.casefold() for token in (
+            'microsoft.com', 'windowsupdate.com', 'msedge', 'delivery.mp',
+            'windows.com'))
         result.append(DeepItem(
-            category='BITS-задания', title=job, evidence=evidence,
+            category='BITS-задания',
+            title=f'{job} → {host}' if host else job,
+            evidence=', '.join(parts),
             fix_line=f'BitsCancel: {job}', kind=act.BITS_CANCEL,
             recommended=False,
-            note='BITS может использоваться и легитимными обновлениями'))
+            classification=CLASS_REVIEW if trusted else CLASS_SECURITY,
+            note=('Похоже на обновление Windows/Edge: отмена прервёт загрузку. '
+                  'Проверьте домен и дату создания.'
+                  if trusted else
+                  'Сторонний источник загрузки через BITS: проверьте, что это '
+                  'за задание')))
     return result
 
 

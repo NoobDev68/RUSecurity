@@ -1289,4 +1289,30 @@ def test_recent_files_filters_and_dedupes(tmp_path, monkeypatch):
     monkeypatch.setattr(
         deep, '_signed', lambda path: path.endswith('signed.exe'))
     items = deep._recent_files()
-    assert [item.title for item in items] == [str(fresh)]
+    assert len(items) == 1
+    assert items[0].title.startswith(str(fresh))
+    assert items[0].classification == deep.CLASS_REVIEW
+
+
+def test_bits_jobs_show_url_and_trust_microsoft(monkeypatch):
+    monkeypatch.setattr(deep, '_powershell_json', lambda *args, **kwargs: [{
+        'DisplayName': 'Edge Component Updater',
+        'State': 'Transferred',
+        'CreationTime': '2026-12-10T14:19:48',
+        'Url': 'http://msedge.b.tlu.dl.delivery.mp.microsoft.com/files/x',
+    }])
+    items = deep._bits_jobs()
+    assert len(items) == 1
+    assert 'msedge' in items[0].title
+    assert 'домен' in items[0].evidence
+    assert items[0].classification == deep.CLASS_REVIEW
+    assert items[0].recommended is False
+
+
+def test_bits_jobs_flag_external_source(monkeypatch):
+    monkeypatch.setattr(deep, '_powershell_json', lambda *args, **kwargs: [{
+        'DisplayName': 'Update', 'Url': 'http://evil.example/payload.exe'}])
+    items = deep._bits_jobs()
+    assert len(items) == 1
+    assert items[0].classification == deep.CLASS_SECURITY
+    assert 'evil.example' in items[0].title
