@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import logging
+import re
+from contextlib import redirect_stdout
 from dataclasses import dataclass, field
+from io import StringIO
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional
 
 import GenFix
 from report_parser import is_boilerplate_action
 
 from . import deep, names
 from .fixer import actions as act
+
+if TYPE_CHECKING:
+    from .core.scanner import ScanOptions
 
 # Категории fixlist (комментарии GenFix) → подписи для интерфейса
 _SECTION_LABELS: Dict[str, str] = {
@@ -139,11 +145,12 @@ def analyze(report_path: Path, addition_path: Optional[Path] = None,
     logger = logging.getLogger('generate_fixlist')
     logger.addHandler(collector)
     try:
-        text = GenFix.generate_fixlist(
-            str(report_path),
-            additional_path=str(addition_path) if addition_path else None,
-            output_path=str(output_path) if output_path else None,
-        )
+        with redirect_stdout(StringIO()):
+            text = GenFix.generate_fixlist(
+                str(report_path),
+                additional_path=str(addition_path) if addition_path else None,
+                output_path=str(output_path) if output_path else None,
+            )
     finally:
         logger.removeHandler(collector)
     text = text or ''
@@ -158,8 +165,22 @@ def analyze(report_path: Path, addition_path: Optional[Path] = None,
     if deep_path:
         deep_items.extend(deep.load(Path(deep_path), Path(report_path)))
     items = _filter_findings(findings(text), options)
+    covered_clsids = set()
+    for item in items:
+        fix = item.fix or item.text
+        if item.kind == act.REG_KEY and '\\clsid\\' in fix.casefold():
+            guid = _clsid(fix)
+            if guid:
+                covered_clsids.add(guid)
+    if covered_clsids:
+        deep_items = [
+            item for item in deep_items
+            if not (item.fix_line.casefold().startswith('regkey:')
+                    and _clsid(item.fix_line) in covered_clsids)
+        ]
     items = _merge_deep_findings(items, deep_items)
-    fix_lines = [item.fix_line for item in deep_items if item.fix_line]
+    fix_lines = [item.fix_line for item in deep_items
+                 if item.fix_line and item.recommended]
     text = _merge_deep_fixlist(text, fix_lines)
     actions = [line for line in parse_fixlist_text(text)
                if not is_boilerplate_action(line)]
@@ -238,6 +259,11 @@ def _merge_deep_fixlist(text: str, lines: List[str]) -> str:
 
 def _norm(text: str) -> str:
     return ' '.join(str(text).split())
+
+
+def _clsid(text: str) -> str:
+    match = re.search(r'\{[0-9A-Fa-f-]+\}', str(text))
+    return match.group(0).casefold() if match else ''
 
 
 def _filter_findings(items: List[Finding],

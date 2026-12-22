@@ -8,7 +8,7 @@ from typing import List, Optional
 
 from .. import winapi
 
-_PS = [winapi.system_tool('powershell.exe'), '-NoProfile', '-NonInteractive',
+_PS = [winapi.powershell_exe(), '-NoProfile', '-NonInteractive',
        '-Command']
 _LOG_NAMES = ('Application', 'System')
 

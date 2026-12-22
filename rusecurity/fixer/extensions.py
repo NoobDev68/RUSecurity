@@ -17,6 +17,27 @@ from typing import Callable, List, Tuple
 from . import browsers
 
 
+def _critical_target(target: Path) -> bool:
+    """Не дать удалить корень диска или системный каталог из подменённого Preferences."""
+    try:
+        resolved = target.resolve()
+    except OSError:
+        resolved = target.absolute()
+    if resolved == resolved.parent:
+        return True
+    roots = {
+        os.environ.get('SystemRoot', r'C:\Windows'),
+        os.environ.get('ProgramFiles', r'C:\Program Files'),
+        os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)'),
+        os.environ.get('ProgramData', r'C:\ProgramData'),
+        os.environ.get('LOCALAPPDATA', ''),
+        os.environ.get('APPDATA', ''),
+        os.environ.get('USERPROFILE', ''),
+    }
+    critical = {os.path.normcase(os.path.abspath(root)) for root in roots if root}
+    return os.path.normcase(str(resolved)) in critical
+
+
 def _same(first: Path, second: Path) -> bool:
     try:
         return (os.path.normcase(os.path.abspath(first)) ==
@@ -68,10 +89,18 @@ def _remove_mac(data: dict, ext_id: str) -> None:
 def apply(browser: str, path: str, on_backup: Callable[[Path], bool]) -> Tuple[str, str]:
     """Найти и удалить запись расширения. Возвращает статус и пояснение."""
     target = Path(os.path.expandvars(path))
+    if not str(path).strip() or not target.is_absolute():
+        return 'failed', 'путь расширения некорректен — настройки не изменены'
+    if _critical_target(target):
+        return 'failed', ('путь расширения указывает на защищённый каталог — '
+                          'настройки и папка не изменены')
     matches: List[Tuple[Path, List[str], bool]] = []
     for profile, prefix in browsers.chromium_profiles():
-        if prefix != browser.upper():
+        if prefix.casefold() != browser.casefold():
             continue
+        if target.resolve() == profile.resolve() or target.resolve() == profile.parent.resolve():
+            return 'failed', ('путь расширения указывает на профиль браузера — '
+                              'настройки и папка не изменены')
         prefs_path = profile / 'Preferences'
         secure_path = profile / 'Secure Preferences'
         prefs = _load(prefs_path)

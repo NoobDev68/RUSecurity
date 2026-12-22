@@ -114,6 +114,9 @@ def _iter_files(folder: str, started: float) -> Iterator[str]:
                 return
             try:
                 if entry.is_dir(follow_symlinks=False):
+                    if (os.path.islink(entry.path)
+                            or os.path.isjunction(entry.path)):
+                        continue
                     stack.append(entry.path)
                     continue
                 if not entry.is_file(follow_symlinks=False):

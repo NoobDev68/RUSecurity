@@ -253,7 +253,7 @@ def _collect_extra(ctx: ScanContext, output_dir: Path, report_path: Path,
     items: List[deep.DeepItem] = []
     if options.intercepts:
         ctx.check_cancel()
-        items.extend(deep.collect_quick(ctx.users()))
+        items.extend(deep.collect_quick(ctx.users(), cancel=ctx.check_cancel))
     if options.deep:
         ctx.check_cancel()
         items.extend(deep.collect(ctx))

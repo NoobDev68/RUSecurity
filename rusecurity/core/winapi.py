@@ -27,6 +27,13 @@ def system_tool(name: str) -> str:
     return ntpath.join(os.environ.get('SystemRoot', r'C:\Windows'),
                        'System32', name)
 
+
+def powershell_exe() -> str:
+    """Полный путь Windows PowerShell 5.1 (не System32\\powershell.exe)."""
+    return ntpath.join(os.environ.get('SystemRoot', r'C:\Windows'),
+                       'System32', 'WindowsPowerShell', 'v1.0',
+                       'powershell.exe')
+
 if IS_WINDOWS:
     kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
     version_dll = ctypes.WinDLL('version', use_last_error=True)
@@ -763,6 +770,24 @@ def local_admins() -> set:
     advapi32.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR,
                                                 ctypes.POINTER(ctypes.c_void_p)]
     advapi32.LookupAccountSidW.restype = wintypes.BOOL
+    advapi32.LookupAccountSidW.argtypes = [
+        wintypes.LPCWSTR, ctypes.c_void_p, wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD)]
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    class _LOCALGROUP_MEMBERS_INFO_0(ctypes.Structure):
+        _fields_ = [('psid', ctypes.c_void_p)]
+
+    netapi32.NetLocalGroupGetMembers.restype = wintypes.DWORD
+    netapi32.NetLocalGroupGetMembers.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p), wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p]
+    netapi32.NetApiBufferFree.argtypes = [ctypes.c_void_p]
+    netapi32.NetApiBufferFree.restype = wintypes.DWORD
 
     sid = ctypes.c_void_p()
     if not advapi32.ConvertStringSidToSidW('S-1-5-32-544', ctypes.byref(sid)):
@@ -770,7 +795,7 @@ def local_admins() -> set:
     try:
         name_len = wintypes.DWORD()
         domain_len = wintypes.DWORD()
-        use = ctypes.c_int()
+        use = wintypes.DWORD()
         advapi32.LookupAccountSidW(None, sid, None, ctypes.byref(name_len), None,
                                    ctypes.byref(domain_len), ctypes.byref(use))
         group = ctypes.create_unicode_buffer(max(name_len.value, 1))
@@ -779,13 +804,11 @@ def local_admins() -> set:
                                           domain, ctypes.byref(domain_len),
                                           ctypes.byref(use)):
             return set()
-        server = domain.value if domain.value.upper() != os.environ.get('COMPUTERNAME',
-                                                                        '').upper() else None
         buffer = ctypes.c_void_p()
         read = wintypes.DWORD()
         total = wintypes.DWORD()
         result = netapi32.NetLocalGroupGetMembers(
-            server, group.value, 0, ctypes.byref(buffer), 0xFFFFFFFF,
+            None, group.value, 0, ctypes.byref(buffer), 0xFFFFFFFF,
             ctypes.byref(read), ctypes.byref(total), None)
         if result != 0:
             return set()
@@ -797,7 +820,7 @@ def local_admins() -> set:
                 account_domain = ctypes.create_unicode_buffer(256)
                 account_len = wintypes.DWORD(256)
                 account_domain_len = wintypes.DWORD(256)
-                sid_use = ctypes.c_int()
+                sid_use = wintypes.DWORD()
                 if advapi32.LookupAccountSidW(None, members[index].psid, account,
                                               ctypes.byref(account_len), account_domain,
                                               ctypes.byref(account_domain_len),

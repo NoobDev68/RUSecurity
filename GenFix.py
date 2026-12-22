@@ -1349,10 +1349,10 @@ SECURITY_FIXES = [
      '/v "SmartScreenEnabled" /t REG_SZ /d "Warn" /f'),
     ('enablewebcontentevaluation', r'0\b',
      'reg add "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppHost" '
-     '/v "EnableWebContentEvaluation" /t REG_DWORD /d 1 /f'),
+     '/v "EnableWebContentEvaluation" /t REG_DWORD /d "1" /f'),
     ('tamperprotection', r'(0|4)\b',
      'reg add "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Features" '
-     '/v "TamperProtection" /t REG_DWORD /d 5 /f'),
+     '/v "TamperProtection" /t REG_DWORD /d "5" /f'),
 ]
 
 
@@ -1363,4 +1363,3 @@ def check_weakened_security(entry: dict) -> List[str]:
         if re.search(rf'\b{re.escape(keyword)}\s*:\s*{pattern}', norm_lower):
             cmds.append(f'Reg: {fix}')
     return cmds
-

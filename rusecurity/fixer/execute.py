@@ -120,24 +120,39 @@ class Fixer:
         if not parsed:
             return report
         if not self.dry_run:
+            if (self.log_path.resolve()
+                    == (self.backup_dir / 'manifest.json').resolve()):
+                raise ValueError('журнал исправления не может быть файлом '
+                                 'manifest.json — откат будет потерян')
             self.backup_dir.mkdir(parents=True, exist_ok=True)
             report.backup_dir = self.backup_dir
             if self.create_restore_point and any(a.kind in _MUTATING_KINDS for a in parsed):
                 report.restore_point = self._create_restore_point()
         if any(a.kind == act.CLOSE_PROCESSES for a in parsed):
             self._close_processes(parsed)
+        manifest_failed = False
         for action in parsed:
             outcome = self._execute(action)
             report.outcomes.append(outcome)
             self._log(outcome)
             if self.progress:
                 self.progress(action.raw, outcome.status, outcome.detail)
+            if self._manifest and not self.dry_run:
+                try:
+                    self._write_manifest()
+                except OSError as exc:
+                    manifest_failed = True
+                    failure = Outcome(
+                        act.Action(act.MANUAL, 'manifest'), 'failed',
+                        f'не удалось сохранить манифест отката: {exc}')
+                    report.outcomes.append(failure)
+                    self._log(failure)
+                    break
         report.reboot_required = any(
             a.kind in (act.SERVICE, act.REBOOT) for a in parsed)
         if self.dry_run:
             return report
-        self._write_manifest()
-        if report.reboot_required and self.allow_reboot:
+        if report.reboot_required and self.allow_reboot and not manifest_failed:
             self._log_line('[reboot] перезагрузка через 30 секунд')
             _run([winapi.system_tool('shutdown.exe'), '/r', '/t', '30',
                   '/c', 'RUSecurity'], timeout=20)
@@ -182,19 +197,25 @@ class Fixer:
     def _do_reg_set(self, action: act.Action) -> Outcome:
         if self.dry_run:
             return Outcome(action, 'planned', 'восстановить значение')
-        # Для нового ключа экспортировать нечего: откат удалит созданное значение.
-        if (not self._backup_registry_value(action.path)
-                and not registry.missing(action.path)):
-            return Outcome(action, 'failed',
-                           'копия ветки не сохранена — значение не изменено')
-        # Значение до исправления может отсутствовать, поэтому для отката
-        # запоминаем само значение: при возврате его нужно удалить.
-        self._manifest.append({
-            'kind': 'reg_new',
-            'original': f'{action.path}\\{action.name}',
-            'stored': '',
-        })
-        status = registry.set_value(action.path, action.name, action.reg_type, action.value)
+        key_missing = registry.missing(action.path)
+        if not key_missing:
+            existed = registry.value_info(action.path, action.name)
+            if existed is not None:
+                if not self._backup_registry_value(action.path):
+                    return Outcome(action, 'failed',
+                                   'копия ветки не сохранена — значение не изменено')
+        else:
+            existed = None
+        status = registry.set_value(action.path, action.name,
+                                    action.reg_type, action.value)
+        if status != 'done':
+            return Outcome(action, status, f'{action.name}={action.value}')
+        if existed is None:
+            self._manifest.append({
+                'kind': 'reg_new',
+                'original': f'{action.path}\\{action.name}',
+                'stored': '',
+            })
         return Outcome(action, status, f'{action.name}={action.value}')
 
     def _do_service(self, action: act.Action) -> Outcome:
@@ -238,21 +259,23 @@ class Fixer:
             self._firewall_backed_up = True
         status = registry.delete_value(key, action.name)
         detail = f'правило [{action.name}]'
-        if status == 'done' and not self._firewall_reloaded:
-            self._reload_firewall()
-            self._firewall_reloaded = True
-            detail += '; служба брандмауэра перезапущена'
+        if status == 'done':
+            if self._reload_firewall():
+                detail += '; служба брандмауэра перезапущена'
+            else:
+                detail += '; правило удалено, но служба брандмауэра не перезапущена'
         return Outcome(action, status, detail)
 
-    def _reload_firewall(self) -> None:
+    def _reload_firewall(self) -> bool:
         """Применить удаление правил сразу — перезапустить службу брандмауэра."""
         try:
-            _run([winapi.system_tool('powershell.exe'), '-NoProfile',
+            completed = _run([winapi.powershell_exe(), '-NoProfile',
                   '-NonInteractive', '-Command',
                   'Restart-Service mpssvc -Force -ErrorAction SilentlyContinue'],
                  timeout=90)
         except (OSError, subprocess.SubprocessError):
-            pass
+            return False
+        return completed.returncode == 0
 
     def _do_security_provider(self, action: act.Action) -> Outcome:
         path = (f'HKLM\\SOFTWARE\\Microsoft\\Security Center\\Provider'
@@ -272,9 +295,21 @@ class Fixer:
             return Outcome(action, 'planned', 'удалить ярлык из автозагрузки')
         for folder in self._startup_folders():
             candidate = Path(folder) / action.name
-            if candidate.is_file():
+            if candidate.is_file() and self._shortcut_matches(candidate, action.target):
                 return self._delete_path(action, str(candidate))
         return Outcome(action, 'not_found', action.name)
+
+    @staticmethod
+    def _shortcut_matches(candidate: Path, target: str) -> bool:
+        if not target:
+            return False
+        info = winapi.resolve_shortcut(str(candidate))
+        if not info or not info.target:
+            return False
+        actual = os.path.normcase(os.path.normpath(os.path.expandvars(info.target)))
+        raw = os.path.normcase(os.path.expandvars(target))
+        return (raw == actual or raw.startswith(actual + ' (')
+                or raw.startswith(actual + ' ['))
 
     def _do_shortcut_clean(self, action: act.Action) -> Outcome:
         if not action.target:
@@ -361,11 +396,14 @@ class Fixer:
     def _do_service_quote(self, action: act.Action) -> Outcome:
         if self.dry_run:
             return Outcome(action, 'planned', 'взять ImagePath в кавычки')
-        if not registry.exists(action.path):
+        info = registry.value_info(action.path, 'ImagePath')
+        if info is None:
             return Outcome(action, 'not_found', action.path)
-        self._backup_registry_value(action.path)
+        if not self._backup_registry_value(action.path):
+            return Outcome(action, 'failed',
+                           'копия ветки не сохранена — ImagePath не изменён')
         status = registry.set_value(action.path, 'ImagePath',
-                                    'REG_EXPAND_SZ', action.value)
+                                    registry.type_name(info[1]), action.value)
         return Outcome(action, status, action.value)
 
     def _do_file(self, action: act.Action) -> Outcome:
@@ -435,7 +473,8 @@ class Fixer:
         if self.dry_run:
             return Outcome(action, 'planned', 'удалить подозрительные записи hosts')
         path = self.hosts_path
-        if path.is_file():
+        created = not path.is_file()
+        if not created:
             try:
                 text = path.read_bytes().decode('utf-8', errors='surrogateescape')
             except OSError as exc:
@@ -467,11 +506,18 @@ class Fixer:
             path.write_bytes(content.encode('utf-8', errors='surrogateescape'))
         except OSError as exc:
             return Outcome(action, 'failed', str(exc))
+        if created:
+            self._manifest.append({
+                'kind': 'hosts_new',
+                'original': str(path),
+                'stored': '',
+            })
         return Outcome(action, 'done', detail)
 
     def _backup_hosts(self, source: Path) -> bool:
-        target = (self.backup_dir / 'files' / 'hosts'
-                  / f'hosts_{datetime.now():%Y%m%d_%H%M%S}.txt')
+        target = self._unique_path(
+            self.backup_dir / 'files' / 'hosts'
+            / f'hosts_{datetime.now():%Y%m%d_%H%M%S}.txt')
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
@@ -522,7 +568,8 @@ class Fixer:
     def _do_export_key(self, action: act.Action) -> Outcome:
         if self.dry_run:
             return Outcome(action, 'planned', 'экспорт ветки')
-        target = self.backup_dir / 'reg_export' / f'{registry.safe_name(action.path)}.reg'
+        target = self._unique_path(
+            self.backup_dir / 'reg_export' / f'{registry.safe_name(action.path)}.reg')
         ok, message = registry.export_key(action.path, str(target))
         return Outcome(action, 'done' if ok else 'failed', message)
 
@@ -552,6 +599,7 @@ class Fixer:
         digest = hashlib.sha1(name.encode('utf-8')).hexdigest()[:8]
         filename = f'{registry.safe_name(name)[:80]}_{digest}.xml'
         target = self.backup_dir / 'tasks' / filename
+        target = self._unique_path(target)
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(completed.stdout)
@@ -565,7 +613,8 @@ class Fixer:
         return True
 
     def _backup_registry(self, notation: str) -> bool:
-        target = self.backup_dir / 'reg' / f'{registry.safe_name(notation)}.reg'
+        target = self._unique_path(
+            self.backup_dir / 'reg' / f'{registry.safe_name(notation)}.reg')
         ok, _message = registry.export_key(notation, str(target))
         if not ok:
             return False
@@ -591,8 +640,8 @@ class Fixer:
         sddl = winapi.registry_dacl(root, subkey)
         if not sddl:
             return ''
-        target = (self.backup_dir / 'reg_sd'
-                  / f'{registry.safe_name(notation)}.sddl')
+        target = self._unique_path(
+            self.backup_dir / 'reg_sd' / f'{registry.safe_name(notation)}.sddl')
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(sddl, encoding='utf-8')
@@ -670,7 +719,12 @@ class Fixer:
 
     def _backup_target(self, source: Path) -> Path:
         """Свободный путь в бэкапе: существующий файл не перезаписывается."""
-        target = self.backup_dir / 'files' / self._backup_relative(source)
+        return self._unique_path(
+            self.backup_dir / 'files' / self._backup_relative(source))
+
+    @staticmethod
+    def _unique_path(target: Path) -> Path:
+        """Не дать новому бэкапу затереть уже существующий файл."""
         if not target.exists():
             return target
         index = 1
@@ -761,7 +815,7 @@ class Fixer:
         script = ("Checkpoint-Computer -Description 'RUSecurity' "
                   "-RestorePointType 'MODIFY_SETTINGS'")
         try:
-            completed = _run([winapi.system_tool('powershell.exe'), '-NoProfile',
+            completed = _run([winapi.powershell_exe(), '-NoProfile',
                               '-NonInteractive', '-Command', script], timeout=180)
         except (OSError, subprocess.SubprocessError) as exc:
             self._restore_message = f'точка восстановления не создана: {exc}'
@@ -795,13 +849,19 @@ class Fixer:
             'items': [dict(item, id=index + 1)
                       for index, item in enumerate(items)],
         }
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+        target = self.backup_dir / 'manifest.json'
+        temp = target.with_name(target.name + '.tmp')
         try:
-            self.backup_dir.mkdir(parents=True, exist_ok=True)
-            (self.backup_dir / 'manifest.json').write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2),
-                encoding='utf-8')
+            temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                            encoding='utf-8')
+            os.replace(temp, target)
         except OSError:
-            pass
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+            raise
 
     def _write_log(self, report: FixReport) -> Path:
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -818,6 +878,15 @@ class Fixer:
         ]
         if report.reboot_required:
             summary.append('Требуется перезагрузка.')
-        self.log_path.write_text('\n'.join(header + self._log_lines + summary) + '\n',
-                                 encoding='utf-8', newline='\r\n')
+        temp = self.log_path.with_name(self.log_path.name + '.tmp')
+        try:
+            temp.write_text('\n'.join(header + self._log_lines + summary) + '\n',
+                            encoding='utf-8', newline='\r\n')
+            os.replace(temp, self.log_path)
+        except OSError:
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+            raise
         return self.log_path

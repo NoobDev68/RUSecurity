@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Dict
 
 from . import config
@@ -248,7 +249,6 @@ _TRANSLATIONS: Dict[str, str] = {
     'Установленные программы': 'Installed programs',
     'Пользовательские CLSID': 'Custom CLSIDs',
     'Альтернативные потоки данных': 'Alternate data streams',
-    'Ассоциации файлов': 'File associations',
     'Браузеры Chromium': 'Chromium browsers',
     'Браузер Firefox': 'Firefox browser',
 
@@ -422,13 +422,9 @@ _TRANSLATIONS: Dict[str, str] = {
     'неизвестная команда fixlist': 'unknown fixlist command',
     'не разобрать путь реестра': 'cannot parse registry path',
     'нет имени значения реестра': 'no registry value name',
-
-    # --- откат исправлений ------------------------------------------------
-    'Откат исправлений': 'Rollback',
     'Что изменено': 'Changes',
     'Объектов': 'Items',
     'файлы': 'files',
-    'реестр': 'registry',
     'значение реестра': 'registry value',
     'файл настроек': 'settings file',
     'настройки браузера': 'browser settings',
@@ -612,7 +608,6 @@ _TRANSLATIONS: Dict[str, str] = {
         'Hidden items are not shown in future scans.',
     'Снимите галочки с тех, что нужно вернуть в результаты проверки.':
         'Clear the checkboxes of the items to restore.',
-    'Элемент': 'Item',
     'Вернуть выбранные': 'Restore selected',
     'Очистить всё': 'Clear all',
     'Закрыть': 'Close',
@@ -649,7 +644,6 @@ _TRANSLATIONS: Dict[str, str] = {
     'Предпросмотр исправления': 'Fix preview',
     'Проверьте план перед применением.':
         'Review the plan before applying.',
-    'Действие': 'Action',
     'Объект': 'Object',
     'Что будет сделано': 'What will be done',
     'Будет изменено: {planned} · вручную: {manual} · не найдено: {missing}':
@@ -700,14 +694,50 @@ _TRANSLATIONS: Dict[str, str] = {
     'SvcHost/ServiceDll': 'SvcHost/ServiceDll',
     'Корни дисков': 'Drive roots',
     'ярлыки браузеров': 'browser shortcuts',
-    'задачи': 'tasks',
     'BITS-задания': 'BITS jobs',
     'Свежие файлы': 'Recent files',
     'Поисковые движки': 'Search engines',
     'Native Messaging': 'Native Messaging',
-    'процессы': 'processes',
     'поисковые движки': 'search engines',
     'пути служб': 'service paths',
+    'RUSecurity {version} запущен, права: {rights}':
+        'RUSecurity {version} started, rights: {rights}',
+    'администратор': 'administrator',
+    'пользователь': 'standard user',
+    'Добавить': 'Add',
+    'Добавить маску, например *реклама*': 'Add a mask, e.g. *adware*',
+    'ASR: блокировка обфусцированного кода':
+        'ASR: block obfuscated code',
+    'ASR: блокировка персистентности через WMI':
+        'ASR: block WMI persistence',
+    'ASR: блокировка уязвимых подписанных драйверов':
+        'ASR: block vulnerable signed drivers',
+    'ASR: защита LSASS от кражи учётных данных':
+        'ASR: protect LSASS from credential theft',
+    'UAC запрашивает подтверждение у администратора':
+        'UAC asks administrators for confirmation',
+    'Журнал входящего NTLM': 'Incoming NTLM logging',
+    'Запрос UAC на защищённом рабочем столе':
+        'UAC prompt on the secure desktop',
+    'Защита Defender от нежелательных программ (PUA)':
+        'Defender protection against unwanted programs (PUA)',
+    'Контроль учётных записей (UAC) включён':
+        'User Account Control (UAC) enabled',
+    'Ограничение входящего NTLM': 'Restrict incoming NTLM',
+    'включена': 'enabled',
+    'включён': 'enabled',
+    'не задан': 'not set',
+    'не менее 1': 'at least 1',
+    'не менее 2': 'at least 2',
+    'не менее 3': 'at least 3',
+    'не менее 20971520': 'at least 20971520',
+    'Автовход': 'Autologon',
+    'Логон-скрипты': 'Logon scripts',
+    'Отложенные операции': 'Pending operations',
+    'Профили PowerShell': 'PowerShell profiles',
+    'Экранная заставка': 'Screen saver',
+    'кэш и куки браузеров': 'browser cache and cookies',
+    'службы и драйверы': 'services and drivers',
 }
 
 
@@ -732,6 +762,13 @@ def set_language(code: str, save: bool = True) -> str:
         try:
             settings = config.load()
             settings['language'] = code
+            saved_reports = settings.get('reports_dir')
+            if saved_reports:
+                try:
+                    if Path(saved_reports).resolve() == config.REPORTS_DIR.resolve():
+                        settings.pop('reports_dir', None)
+                except OSError:
+                    pass
             config.save(settings)
         except OSError:
             pass

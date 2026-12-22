@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import List, Optional
 
@@ -89,6 +90,48 @@ class HardeningPage(QWidget):
         self._summary.setText(i18n.tr(
             'Проверка ещё не запускалась — показаны все проверяемые параметры.'))
         self._show_empty(False)
+        self._update_state()
+
+    def snapshot_state(self) -> dict:
+        checked = [issue.rule_id for issue in self._selected()]
+        return {
+            'preview': self._preview,
+            'issues': list(self._issues),
+            'checked': checked,
+            'stale': self._stale,
+            'hint': self._hint.text(),
+        }
+
+    def restore_state(self, state: dict) -> None:
+        if state.get('preview', True):
+            return
+        self._preview = False
+        self._issues = list(state.get('issues', []))
+        self._stale = bool(state.get('stale'))
+        self._fill(self._issues)
+        checked = set(state.get('checked', []))
+        if checked:
+            self._table.blockSignals(True)
+            for row, issue in enumerate(self._issues):
+                item = self._table.item(row, 0)
+                if item is not None and issue.rule_id in checked:
+                    item.setCheckState(Qt.CheckState.Checked)
+            self._table.blockSignals(False)
+        total = hardening.counts(self._issues)
+        self._start.setEnabled(True)
+        self._progress.setVisible(False)
+        self._status.setText(i18n.tr('Проверка завершена.'))
+        self._summary.setText(i18n.tr(
+            'Отклонений: {count} · высокая {high} · средняя {medium} · низкая {low}',
+            count=len(self._issues), high=total[hardening.ISSUE_HIGH],
+            medium=total[hardening.ISSUE_MEDIUM],
+            low=total[hardening.ISSUE_LOW]))
+        self._empty_hint.setText('' if self._issues else i18n.tr(
+            'Все проверяемые параметры соответствуют рекомендуемым значениям.'))
+        self._show_empty(not self._issues)
+        self._hint.setText(
+            i18n.tr('Запустите проверку заново, чтобы убедиться в результате.')
+            if self._stale else '')
         self._update_state()
 
     # --- построение -------------------------------------------------------
@@ -288,21 +331,21 @@ class HardeningPage(QWidget):
             check.setFlags(flags)
             self._table.setItem(row, 0, check)
 
-            tooltip = issue.title
+            tooltip = i18n.tr(issue.title)
             if issue.note:
-                tooltip += f'\n{issue.note}'
+                tooltip += f'\n{i18n.tr(issue.note)}'
             if issue.risk:
-                tooltip += f'\n{issue.risk}'
-            if issue.manual:
+                tooltip += f'\n{i18n.tr(issue.risk)}'
+            if not issue.fixable:
                 tooltip += f'\n{i18n.tr("исправляется только вручную")}'
             severity = QTableWidgetItem(i18n.tr(issue.severity_label))
             severity.setForeground(QBrush(QColor(
                 _SEVERITY_COLOR.get(issue.severity, theme.MUTED))))
             cells = (
                 QTableWidgetItem(i18n.tr(issue.section)),
-                QTableWidgetItem(issue.title),
+                QTableWidgetItem(i18n.tr(issue.title)),
                 QTableWidgetItem(issue.current),
-                QTableWidgetItem(issue.expected),
+                QTableWidgetItem(i18n.tr(issue.expected)),
                 severity,
             )
             for index, item in enumerate(cells, start=1):
@@ -317,7 +360,7 @@ class HardeningPage(QWidget):
         self._details.setVisible(issue is not None)
         if issue is None:
             return
-        if issue.manual:
+        if not issue.fixable:
             verdict = i18n.tr('исправляется только вручную')
         elif issue.recommended:
             verdict = i18n.tr('рекомендуется к исправлению')
@@ -328,14 +371,15 @@ class HardeningPage(QWidget):
                                          i18n.tr(issue.severity_label), verdict)))
         self._d_values.setText(i18n.tr(
             'Сейчас: {current} · должно быть: {expected}',
-            current=issue.current, expected=issue.expected))
+            current=i18n.tr(issue.current), expected=i18n.tr(issue.expected)))
         self._d_reason.setText(i18n.tr(
-            'Почему исправлять: {reason}', reason=issue.note))
+            'Почему исправлять: {reason}', reason=i18n.tr(issue.note)))
         self._d_reason.setVisible(bool(issue.note))
         self._d_risk.setText(i18n.tr(
-            'Возможные минусы: {risk}', risk=issue.risk))
+            'Возможные минусы: {risk}', risk=i18n.tr(issue.risk)))
         self._d_risk.setVisible(bool(issue.risk))
-        self._d_how.setText(i18n.tr('Как исправить: {how}', how=issue.how_to))
+        self._d_how.setText(i18n.tr('Как исправить: {how}',
+                                      how=i18n.tr(issue.how_to)))
         self._d_how.setVisible(bool(issue.how_to))
         self._d_cmd_title.setVisible(bool(issue.command))
         self._d_cmd.setText(issue.command)
@@ -343,7 +387,7 @@ class HardeningPage(QWidget):
         self._d_footer.setText(i18n.tr(
             'Изменение обратимо: перед исправлением сохраняется копия ветки '
             'реестра.'))
-        self._d_footer.setVisible(not issue.manual)
+        self._d_footer.setVisible(issue.fixable)
 
     def _current_issue(self) -> Optional[hardening.Issue]:
         rows = sorted({index.row() for index in self._table.selectedIndexes()})
@@ -365,13 +409,16 @@ class HardeningPage(QWidget):
     def _update_state(self, *_args) -> None:
         running = self._running()
         selected = self._selected()
-        self._fix.setEnabled(bool(selected) and not running and not self._stale)
+        active = not running and not self._stale and not self._preview
+        self._fix.setEnabled(bool(selected) and active)
         self._recommend.setEnabled(bool(hardening.recommended(self._issues))
-                                   and not running and not self._stale)
+                                   and active)
         self._mark_all.setEnabled(bool(hardening.fixable(self._issues))
-                                  and not running and not self._stale)
+                                  and active)
 
     def recommend(self) -> None:
+        if self._preview or self._running():
+            return
         recommended_ids = {issue.rule_id
                            for issue in hardening.recommended(self._issues)}
         self._table.blockSignals(True)
@@ -393,6 +440,8 @@ class HardeningPage(QWidget):
                   f'для сети и устройств)')
 
     def mark_all(self) -> None:
+        if self._preview or self._running():
+            return
         self._table.blockSignals(True)
         for row, issue in enumerate(self._issues):
             if issue.manual:
@@ -405,7 +454,7 @@ class HardeningPage(QWidget):
 
     # --- исправление ------------------------------------------------------
     def start_fix(self) -> None:
-        if self._running():
+        if self._running() or self._preview:
             return
         selected = self._selected()
         text = hardening.compose_fixlist(selected)
@@ -459,14 +508,25 @@ class HardeningPage(QWidget):
         self._start.setEnabled(True)
         self._progress.setVisible(False)
         self._status.setText(i18n.tr('Исправление завершено.'))
+        text = self._read_fixlog(log_path)
+        failed = 0
+        needs_reboot = False
         if report is not None:
+            failed = report.failed
             summary = i18n.tr(
                 'Итог: изменено {changed}, ошибок {failed}, вручную {manual}',
                 changed=report.changed, failed=report.failed,
                 manual=report.manual)
+            needs_reboot = bool(report.reboot_required)
         else:
-            summary = i18n.tr('Исправление выполнено')
-        self._read_fixlog(log_path)
+            match = re.search(r'Итог: изменено (\d+), ошибок (\d+), вручную (\d+)',
+                              text)
+            if match:
+                failed = int(match.group(2))
+                summary = match.group(0)
+            else:
+                summary = i18n.tr('Исправление выполнено')
+            needs_reboot = 'Требуется перезагрузка.' in text
         self._table.blockSignals(True)
         for row in range(self._table.rowCount()):
             item = self._table.item(row, 0)
@@ -477,12 +537,11 @@ class HardeningPage(QWidget):
         self._update_state()
         self._hint.setText(i18n.tr(
             'Запустите проверку заново, чтобы убедиться в результате.'))
-        if report is not None and report.failed:
+        if failed:
             QMessageBox.warning(self, i18n.tr('Исправление завершено с ошибками'),
                                 summary)
         else:
             QMessageBox.information(self, i18n.tr('Исправление выполнено'), summary)
-        needs_reboot = bool(report.reboot_required) if report is not None else False
         self._offer_reboot(needs_reboot)
 
     def _on_fix_failed(self, message: str) -> None:
@@ -499,12 +558,13 @@ class HardeningPage(QWidget):
             text = Path(log_path).read_text(encoding='utf-8', errors='replace')
         except OSError:
             self._log('Журнал исправления не найден.')
-            return
+            return ''
         for line in text.splitlines():
             stripped = line.strip()
             if not stripped or stripped.startswith(('RUSecurity', 'Бэкапы:')):
                 continue
             self._log(stripped)
+        return text
 
     def _offer_reboot(self, needed: bool) -> None:
         if not needed:

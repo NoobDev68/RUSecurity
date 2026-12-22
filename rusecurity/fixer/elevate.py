@@ -15,6 +15,9 @@ _SEE_MASK_NOCLOSEPROCESS = 0x00000040
 _SEE_MASK_FLAG_NO_UI = 0x00000400
 _ERROR_CANCELLED = 1223
 _INFINITE = 0xFFFFFFFF
+_WAIT_OBJECT_0 = 0
+_WAIT_TIMEOUT = 0x102
+_WAIT_FAILED = 0xFFFFFFFF
 
 
 def is_admin() -> bool:
@@ -58,6 +61,15 @@ def run_elevated(args: List[str], timeout: int = 900) -> Tuple[bool, Optional[in
     """
     shell32 = ctypes.WinDLL('shell32', use_last_error=True)
     kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(_SHELLEXECUTEINFOW)]
+    shell32.ShellExecuteExW.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.GetExitCodeProcess.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
     params = subprocess.list2cmdline(['-m', 'rusecurity'] + list(args))
     info = _SHELLEXECUTEINFOW()
     info.cbSize = ctypes.sizeof(_SHELLEXECUTEINFOW)
@@ -74,9 +86,17 @@ def run_elevated(args: List[str], timeout: int = 900) -> Tuple[bool, Optional[in
             return False, None, 'запрос прав отменён'
         return False, None, f'не удалось запустить с правами администратора (код {error})'
     try:
-        kernel32.WaitForSingleObject(info.hProcess, timeout * 1000)
+        waited = kernel32.WaitForSingleObject(info.hProcess, timeout * 1000)
+        if waited == _WAIT_TIMEOUT:
+            return False, None, (f'дочерний процесс не завершился за {timeout} с; '
+                                 'операция может ещё выполняться')
+        if waited != _WAIT_OBJECT_0:
+            return False, None, (f'не удалось дождаться дочернего процесса '
+                                 f'(код {waited})')
         code = wintypes.DWORD()
-        kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(code))
+        if not kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(code)):
+            return False, None, (f'не удалось получить код выхода '
+                                 f'({ctypes.get_last_error()})')
         return True, int(code.value), ''
     finally:
         kernel32.CloseHandle(info.hProcess)

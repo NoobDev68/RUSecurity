@@ -41,6 +41,8 @@ def _profile_label(profile_dir: str) -> str:
 
 def _chromium_profile_lines(prefix: str, profile_dir: str) -> List[str]:
     prefs = _load_json(os.path.join(profile_dir, 'Preferences'))
+    secure = _load_json(os.path.join(profile_dir, 'Secure Preferences'))
+    sources = [prefs] + ([secure] if isinstance(secure, dict) and secure else [])
     label = _profile_label(profile_dir)
     meta = winapi.file_meta(profile_dir)
     lines = [f'{prefix} Profile: {profile_dir}' +
@@ -59,36 +61,70 @@ def _chromium_profile_lines(prefix: str, profile_dir: str) -> List[str]:
         stamp = winapi.file_meta(ext_dir)
         date = f' [{stamp[1]:%Y-%m-%d}]' if stamp else ''
         lines.append(f'{prefix} Extension: ({name}) - {ext_dir}{date}')
-    provider = prefs.get('default_search_provider') or {}
-    if isinstance(provider, dict) and provider.get('url'):
-        lines.append(f'{prefix} DefaultSearchURL: {label} -> {defang(str(provider["url"]))}')
-    if isinstance(provider, dict) and provider.get('keyword'):
-        lines.append(f'{prefix} DefaultSearchKeyword: {label} -> {provider["keyword"]}')
-    homepage = prefs.get('homepage') or ''
-    if isinstance(homepage, str) and homepage:
-        lines.append(f'{prefix} HomePage: {label} -> {defang(homepage)}')
-    startup = prefs.get('session') or {}
-    urls = startup.get('startup_urls') or []
-    if isinstance(urls, list):
-        for url in urls[:3]:
-            if isinstance(url, str) and url:
-                lines.append(f'{prefix} StartupUrls: {label} -> {defang(url)}')
+    providers = []
+    for data in sources:
+        legacy = data.get('default_search_provider') or {}
+        modern = ((data.get('default_search_provider_data') or {})
+                  .get('template_url_data') or {})
+        for provider in (legacy, modern):
+            if isinstance(provider, dict):
+                providers.append(provider)
+    seen_urls = set()
+    seen_keywords = set()
+    for provider in providers:
+        url = provider.get('url')
+        if isinstance(url, str) and url and url not in seen_urls:
+            seen_urls.add(url)
+            lines.append(f'{prefix} DefaultSearchURL: {label} -> {defang(url)}')
+        keyword = provider.get('keyword')
+        if isinstance(keyword, str) and keyword and keyword not in seen_keywords:
+            seen_keywords.add(keyword)
+            lines.append(f'{prefix} DefaultSearchKeyword: {label} -> {keyword}')
+    seen_home = set()
+    for data in sources:
+        homepage = data.get('homepage') or ''
+        if isinstance(homepage, str) and homepage and homepage not in seen_home:
+            seen_home.add(homepage)
+            lines.append(f'{prefix} HomePage: {label} -> {defang(homepage)}')
+    seen_startup = set()
+    for data in sources:
+        startup = data.get('session') or {}
+        urls = startup.get('startup_urls') or []
+        if isinstance(urls, list):
+            for url in urls[:3]:
+                if isinstance(url, str) and url and url not in seen_startup:
+                    seen_startup.add(url)
+                    lines.append(f'{prefix} StartupUrls: {label} -> {defang(url)}')
     return lines
 
 
 def chromium_browsers(ctx: ScanContext) -> List[str]:
     ctx.step('Браузеры Chromium')
     lines: List[str] = []
-    local = os.environ.get('LOCALAPPDATA', '')
+    local_roots = []
+    current = os.environ.get('LOCALAPPDATA', '')
+    if current:
+        local_roots.append(current)
+    for profile in getattr(ctx, 'profiles', {}).values():
+        if profile:
+            local_roots.append(os.path.join(profile, 'AppData', 'Local'))
+    local_roots = list(dict.fromkeys(
+        os.path.normcase(os.path.abspath(root)) for root in local_roots))
     for prefix, relative in CHROMIUM_BROWSERS:
-        user_data = os.path.join(local, relative)
-        if not os.path.isdir(user_data):
-            continue
-        for entry in sorted(os.listdir(user_data)):
-            profile = os.path.join(user_data, entry)
-            if not os.path.isfile(os.path.join(profile, 'Preferences')):
+        seen_profiles = set()
+        for local in local_roots:
+            user_data = os.path.join(local, relative)
+            if not os.path.isdir(user_data):
                 continue
-            lines += _chromium_profile_lines(prefix, profile)
+            for entry in sorted(os.listdir(user_data)):
+                profile = os.path.join(user_data, entry)
+                marker = os.path.normcase(os.path.abspath(profile))
+                if marker in seen_profiles:
+                    continue
+                seen_profiles.add(marker)
+                if not os.path.isfile(os.path.join(profile, 'Preferences')):
+                    continue
+                lines += _chromium_profile_lines(prefix, profile)
     return lines
 
 

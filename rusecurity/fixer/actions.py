@@ -77,7 +77,7 @@ _RE_SECURITY = re.compile(r'^(AV|FW):\s*(.+?)\s*(\{[0-9A-Fa-f-]+\})\s*$')
 _RE_CLSID = re.compile(r'^CustomCLSID:\s*(.+?)\s*->')
 _RE_BHO = re.compile(r'^BHO(?:-x32)?:\s*.+?\s*->\s*(\{[0-9A-Fa-f-]+\})')
 _RE_SHORTCUT = re.compile(r'^Shortcut(?:WithArgument)?:\s*(.+?)\s*->')
-_RE_SHORTCUT_TARGET = re.compile(r'^ShortcutTarget:\s*(.+?)\s*->')
+_RE_SHORTCUT_TARGET = re.compile(r'^ShortcutTarget:\s*(.+?)\s*->\s*(.+?)\s*$')
 _RE_EXTENSION = re.compile(
     r'^(?P<browser>CHR|Edge|Brave|YAN)\s+Extension:\s*\((?P<name>.*?)\)\s*-\s*'
     r'(?P<path>.+?)(?:\s*\[\d{4}-\d{2}-\d{2}\])?$')
@@ -91,12 +91,12 @@ _RE_INSTALLED_PROGRAM = re.compile(
     r'^.+?\s+\((?P<path>(?:HKLM(?:-x32)?|HKU|HKCU)\\[^)]+)\)'
     r'(?:\s+\(Version:[^)]*\))?'
     r'\s+Hidden\s*$')
-_RE_REG_ADD = re.compile(r'^Reg:\s*reg\s+add\s+"(?P<path>[^"]+)"\s+'
-                         r'(?:/v\s+"(?P<name>[^"]*)"\s+)?'
+_RE_REG_ADD = re.compile(r'^Reg:\s*reg\s+add\s+(?:"(?P<path>[^"]+)"|(?P<path_raw>\S+))\s+'
+                         r'(?:/v\s+(?:"(?P<name>[^"]*)"|(?P<name_raw>\S+))\s+)?'
                          r'(?:/t\s+(?P<type>\w+)\s+)?'
-                         r'(?:/d\s+"(?P<data>[^"]*)"\s+)?'
+                         r'(?:/d\s+(?:"(?P<data>[^"]*)"|(?P<data_raw>\S*))\s+)?'
                          r'(?:/f)?\s*$', re.IGNORECASE)
-_RE_RUN_VALUE = re.compile(r'^([A-Za-z0-9_\\ .-]+?):\s*\[([^\]]*)\]')
+_RE_VALUE_TAIL = re.compile(r'^\s*\[([^\]]*)\]')
 
 # Служебные псевдонимы в путях реестра
 _HIVE_PREFIXES = ('HKLM-x32\\...\\', 'HKLM\\...\\', 'HKU\\', 'HKCU\\...\\', 'HKCR\\')
@@ -188,8 +188,12 @@ def _parse_line(line: str) -> Action:
 
     match = _RE_REG_ADD.match(line)
     if match:
-        return Action(REG_SET, line, path=match.group('path'),
-                      name=match.group('name') or '', value=match.group('data') or '',
+        return Action(REG_SET, line,
+                      path=match.group('path') or match.group('path_raw'),
+                      name=(match.group('name') if match.group('name') is not None
+                            else (match.group('name_raw') or '')),
+                      value=(match.group('data') if match.group('data') is not None
+                             else (match.group('data_raw') or '')),
                       reg_type=(match.group('type') or 'REG_SZ'))
 
     match = _RE_TASK.match(line)
@@ -232,7 +236,8 @@ def _parse_line(line: str) -> Action:
 
     match = _RE_SHORTCUT_TARGET.match(line)
     if match:
-        return Action(SHORTCUT_TARGET, line, name=match.group(1).strip())
+        return Action(SHORTCUT_TARGET, line, name=match.group(1).strip(),
+                      target=match.group(2).strip())
 
     match = _RE_EXTENSION.match(line)
     if match:
@@ -287,10 +292,14 @@ def _parse_registry_line(line: str) -> Action:
     if not tail:
         return Action(MANUAL, line, manual_reason='не разобрать путь реестра')
     path = head.strip()
-    value_match = _RE_RUN_VALUE.match(line)
-    if value_match:
-        return Action(REG_VALUE, line, path=path, name=value_match.group(2))
     guid_match = re.search(r'(\{[0-9A-Fa-f-]+\})', tail)
+    if (guid_match and tail.lstrip().startswith('[{')
+            and ('active setup' in path.lower()
+                 or 'installed components' in path.lower())):
+        return Action(REG_KEY, line, path=path + '\\' + guid_match.group(1))
+    value_match = _RE_VALUE_TAIL.match(tail)
+    if value_match:
+        return Action(REG_VALUE, line, path=path, name=value_match.group(1))
     if guid_match and ('mountpoints2' in path.lower()
                        or 'active setup' in path.lower()
                        or 'installed components' in path.lower()):

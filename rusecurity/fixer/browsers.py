@@ -46,6 +46,13 @@ _PREF_HOMEPAGE_VALUE = re.compile(
     r'"((?:[^"\\]|\\.)*)"\s*\)\s*;')
 
 
+def _browser_dir(prefix: str) -> str:
+    for key, value in CHROMIUM_DIRS.items():
+        if key.casefold() == prefix.casefold():
+            return value
+    return ''
+
+
 def _expected(url: str) -> str:
     """Отчёт хранит URL в defang-виде (hxxp://), сравниваем с настоящим."""
     low = url.lower()
@@ -79,14 +86,16 @@ def _current_values(prefix: str, folder: Path, setting: str) -> List[str]:
         if not isinstance(data, dict):
             continue
         if setting.lower() in _SEARCH_SETTINGS:
+            field = ('keyword' if setting.lower() == 'defaultsearchkeyword'
+                     else 'url')
             provider = data.get('default_search_provider')
-            if isinstance(provider, dict) and isinstance(provider.get('url'), str):
-                values.append(provider['url'])
+            if isinstance(provider, dict) and isinstance(provider.get(field), str):
+                values.append(provider[field])
             provider = data.get('default_search_provider_data')
             if isinstance(provider, dict):
                 template = provider.get('template_url_data')
-                if isinstance(template, dict) and isinstance(template.get('url'), str):
-                    values.append(template['url'])
+                if isinstance(template, dict) and isinstance(template.get(field), str):
+                    values.append(template[field])
         elif setting.lower() == 'homepage':
             value = data.get('homepage')
             if isinstance(value, str) and value:
@@ -101,7 +110,8 @@ def _current_values(prefix: str, folder: Path, setting: str) -> List[str]:
 
 def close(prefix: str) -> List[str]:
     """Закрыть процессы браузера, чтобы он не перезаписал настройки."""
-    names = {name.lower() for name in PROCESSES.get(prefix.upper(), ())}
+    names = {name.lower() for key, processes in PROCESSES.items()
+             if key.casefold() == prefix.casefold() for name in processes}
     if not names:
         return []
     closed: List[str] = []
@@ -139,7 +149,7 @@ def _profiles(prefix: str, target: str) -> List[Path]:
     if prefix.upper() == 'FF':
         root = Path(os.environ.get('APPDATA', '')) / target.replace('/', '\\')
         return [root] if (root / 'prefs.js').is_file() else []
-    relative = CHROMIUM_DIRS.get(prefix)
+    relative = _browser_dir(prefix)
     if not relative:
         return []
     user_data = Path(os.environ.get('LOCALAPPDATA', '')) / relative
@@ -157,10 +167,10 @@ def _profiles(prefix: str, target: str) -> List[Path]:
 def apply(prefix: str, setting: str, target: str, url: str,
           on_backup: Callable[[Path], bool]) -> Tuple[str, str]:
     """Применить исправление. Возвращает статус и пояснение для журнала."""
-    closed = close(prefix)
     folders = _profiles(prefix, target)
     if not folders:
         return 'not_found', f'профиль не найден: {target}'
+    closed = close(prefix)
     changed = 0
     mismatched = 0
     for folder in folders:
@@ -175,7 +185,7 @@ def apply(prefix: str, setting: str, target: str, url: str,
                 continue
             if not on_backup(path):
                 return 'failed', f'копия профиля не сохранена: {path.name}'
-            if _fix_file(prefix, path, setting):
+            if _fix_file(prefix, path, setting, url):
                 changed += 1
     if not changed:
         if mismatched:
@@ -187,10 +197,10 @@ def apply(prefix: str, setting: str, target: str, url: str,
     return 'done', detail
 
 
-def _fix_file(prefix: str, path: Path, setting: str) -> bool:
+def _fix_file(prefix: str, path: Path, setting: str, url: str = '') -> bool:
     if prefix.upper() == 'FF':
         return _fix_firefox(path, setting)
-    return _fix_chromium(path, setting)
+    return _fix_chromium(path, setting, url)
 
 
 def _load_json(path: Path):
@@ -207,23 +217,33 @@ def _write_json(path: Path, data: dict) -> None:
     os.replace(temp, path)
 
 
-def _fix_chromium(path: Path, setting: str) -> bool:
+def _fix_chromium(path: Path, setting: str, url: str = '') -> bool:
     data = _load_json(path)
     if not isinstance(data, dict):
         return False
-    if not _mutate_chromium(data, setting):
+    if not _mutate_chromium(data, setting, url):
         return False
     _write_json(path, data)
     return True
 
 
-def _mutate_chromium(data: dict, setting: str) -> bool:
+def _mutate_chromium(data: dict, setting: str, url: str = '') -> bool:
     key = setting.lower()
     if key == 'startupurls':
         session = data.get('session')
         if not isinstance(session, dict) or 'startup_urls' not in session:
             return False
-        session.pop('startup_urls', None)
+        urls = session.get('startup_urls')
+        if not isinstance(urls, list):
+            return False
+        kept = [item for item in urls
+                if not (isinstance(item, str) and _same(item, url))]
+        if len(kept) == len(urls):
+            return False
+        if kept:
+            session['startup_urls'] = kept
+        else:
+            session.pop('startup_urls', None)
         return True
     names = _SEARCH_KEYS if key in _SEARCH_SETTINGS else _HOMEPAGE_KEYS
     changed = False

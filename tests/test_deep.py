@@ -1268,7 +1268,7 @@ def test_autorun_traps_double_extension(monkeypatch):
     assert 'двойное расширение' in items[0].evidence
 
 
-def test_recent_files_filters_and_dedupes(tmp_path, monkeypatch):
+def test_recent_files_filters_and_keeps_distinct_paths(tmp_path, monkeypatch):
     temp = tmp_path / 'temp'
     (temp / 'sub').mkdir(parents=True)
     fresh = temp / 'bad.exe'
@@ -1289,8 +1289,9 @@ def test_recent_files_filters_and_dedupes(tmp_path, monkeypatch):
     monkeypatch.setattr(
         deep, '_signed', lambda path: path.endswith('signed.exe'))
     items = deep._recent_files()
-    assert len(items) == 1
-    assert items[0].title.startswith(str(fresh))
+    assert len(items) == 2
+    assert {item.title.split(' (')[0] for item in items} == {
+        str(fresh), str(duplicate)}
     assert items[0].classification == deep.CLASS_REVIEW
 
 

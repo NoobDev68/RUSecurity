@@ -203,6 +203,25 @@ def missing(notation: str) -> bool:
     return False
 
 
+def value_info(notation: str, name: str):
+    """Текущее значение и тип REG_*; None — ключа или значения нет."""
+    hive_name, subkey = split_notation(notation)
+    root = _HIVES.get(hive_name)
+    if root is None:
+        raise ValueError(f'неизвестная ветвь реестра: {notation}')
+    try:
+        key = winreg.OpenKey(root, subkey, 0, winreg.KEY_READ | _VIEW_64)
+    except FileNotFoundError:
+        return None
+    try:
+        try:
+            return winreg.QueryValueEx(key, name)
+        except FileNotFoundError:
+            return None
+    finally:
+        winreg.CloseKey(key)
+
+
 _REG_TYPES = {
     'REG_SZ': winreg.REG_SZ,
     'REG_EXPAND_SZ': winreg.REG_EXPAND_SZ,
@@ -211,6 +230,19 @@ _REG_TYPES = {
     'REG_BINARY': winreg.REG_BINARY,
     'REG_MULTI_SZ': winreg.REG_MULTI_SZ,
 }
+
+_REG_NAMES = {
+    winreg.REG_SZ: 'REG_SZ',
+    winreg.REG_EXPAND_SZ: 'REG_EXPAND_SZ',
+    winreg.REG_DWORD: 'REG_DWORD',
+    winreg.REG_QWORD: 'REG_QWORD',
+    winreg.REG_BINARY: 'REG_BINARY',
+    winreg.REG_MULTI_SZ: 'REG_MULTI_SZ',
+}
+
+
+def type_name(kind: int) -> str:
+    return _REG_NAMES.get(kind, 'REG_SZ')
 
 
 def set_value(notation: str, name: str, reg_type: str, data: str) -> str:
@@ -221,11 +253,18 @@ def set_value(notation: str, name: str, reg_type: str, data: str) -> str:
         raise ValueError(f'неизвестная ветвь реестра: {notation}')
     key = winreg.CreateKeyEx(hive, subkey, 0, winreg.KEY_SET_VALUE | _VIEW_64)
     try:
-        kind = _REG_TYPES.get(reg_type.upper(), winreg.REG_SZ)
+        if not reg_type:
+            kind = winreg.REG_SZ
+        else:
+            kind = _REG_TYPES.get(reg_type.upper())
+            if kind is None:
+                raise ValueError(f'неподдерживаемый тип реестра: {reg_type}')
         if kind in (winreg.REG_DWORD, winreg.REG_QWORD):
             value = int(data, 0)
         elif kind == winreg.REG_MULTI_SZ:
             value = [part for part in data.split('\\0') if part]
+        elif kind == winreg.REG_BINARY:
+            value = bytes.fromhex(''.join(data.split()))
         else:
             value = data
         winreg.SetValueEx(key, name, 0, kind, value)

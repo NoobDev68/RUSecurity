@@ -241,7 +241,7 @@ def wmi_subscriptions() -> List[str]:
     try:
         import subprocess
         completed = subprocess.run(
-            [winapi.system_tool('powershell.exe'), '-NoProfile',
+            [winapi.powershell_exe(), '-NoProfile',
              '-NonInteractive', '-Command', script], capture_output=True,
             timeout=90, creationflags=0x08000000)
     except (OSError, subprocess.SubprocessError):

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -47,12 +49,15 @@ class ScanWorker(QThread):
         self.progress.emit(message)
 
     def run(self) -> None:
-        from .. import analyzer
+        from .. import analyzer, deep
         from ..core.context import ScanCancelled
         started = datetime.now()
         began = time.monotonic()
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        stage = self.output_dir / f'.rusecurity-scan-{time.time_ns()}'
+        stage.mkdir(parents=True, exist_ok=False)
         try:
-            result = scanner.scan(self.output_dir, options=self.options,
+            result = scanner.scan(stage, options=self.options,
                                   progress=self._emit_progress,
                                   cancel=lambda: self._cancel_requested)
             if self._cancel_requested:
@@ -61,12 +66,38 @@ class ScanWorker(QThread):
             analysis = analyzer.analyze(result.report, result.addition,
                                         options=self.options,
                                         deep_path=result.deep)
+            final_report = self.output_dir / result.report.name
+            final_addition = (self.output_dir / result.addition.name
+                              if result.addition else None)
+            final_deep = self.output_dir / result.deep.name if result.deep else None
+            deep_items = (deep.load(result.deep, result.report)
+                          if result.deep and final_deep else [])
+            os.replace(result.report, final_report)
+            if result.addition and final_addition:
+                os.replace(result.addition, final_addition)
+            else:
+                for candidate in names.addition_candidates(final_report):
+                    candidate.unlink(missing_ok=True)
+            if result.deep and final_deep:
+                if deep_items:
+                    deep.save(final_deep, final_report, deep_items)
+                else:
+                    result.deep.unlink(missing_ok=True)
+                    final_deep = None
+            else:
+                (self.output_dir / names.DEEP).unlink(missing_ok=True)
+            result = ScanResult(
+                report=final_report, addition=final_addition,
+                entries=result.entries, addition_entries=result.addition_entries,
+                deep=final_deep, deep_count=result.deep_count)
         except ScanCancelled:
             self.cancelled.emit()
             return
         except Exception as exc:  # noqa: BLE001 - показываем пользователю текст ошибки
             self.failed.emit(str(exc))
             return
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
         self.finished_ok.emit(ScanBundle(result, analysis, self.options,
                                          time.monotonic() - began, started))
 
@@ -117,15 +148,20 @@ class FixWorker(QThread):
             fixlist = self.log_path.with_name(names.FIXLIST)
             fixlist.parent.mkdir(parents=True, exist_ok=True)
             fixlist.write_text(self.text, encoding='utf-8', newline='')
-            args = ['apply', str(fixlist), '--yes', '--log', str(self.log_path),
-                    '--backup-dir', str(self.backup_dir)]
+            args = ['apply', str(fixlist.resolve()), '--yes',
+                    '--log', str(self.log_path.resolve()),
+                    '--backup-dir', str(self.backup_dir.resolve())]
             if not self.create_restore_point:
                 args.append('--no-restore-point')
             if self.allow_reboot:
                 args.append('--reboot')
-            ok, _code, message = elevate.run_elevated(args)
+            self.log_path.unlink(missing_ok=True)
+            ok, code, message = elevate.run_elevated(args)
             if not ok:
-                self.failed.emit(message)
+                self.failed.emit(message or 'не удалось выполнить исправление')
+                return
+            if code:
+                self.failed.emit(message or f'исправление завершилось с кодом {code}')
                 return
             self.finished_ok.emit(None, str(self.log_path))
         except Exception as exc:  # noqa: BLE001
@@ -184,11 +220,11 @@ class RestoreWorker(QThread):
                     results = quarantine.restore_many(
                         items, manifest.parent / 'restore-log.txt')
                     failed += sum(1 for _entry, status in results
-                                  if status.startswith('failed'))
+                                  if status != 'done')
                 self.finished_ok.emit(1 if failed else 0)
                 return
             for manifest, ids in groups.items():
-                args = ['restore', str(manifest), '--yes']
+                args = ['restore', str(manifest.resolve()), '--yes']
                 for item_id in ids:
                     args += ['--item', str(item_id)]
                 ok, code, message = elevate.run_elevated(args)

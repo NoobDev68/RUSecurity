@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import zipfile
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Iterable, List, Optional, Sequence
 
 from . import names
 
@@ -102,10 +103,22 @@ def _fixlog_summary(path: Path) -> tuple:
     return done, total
 
 
-def export_markdown(target: Path, text: str) -> Path:
+def export_markdown(target: Path, text: str,
+                    protected: Iterable[Path] = ()) -> Path:
     target = Path(target)
+    if target.resolve() in {Path(path).resolve() for path in protected}:
+        raise ValueError('нельзя сохранять сводку поверх исходного отчёта')
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text, encoding='utf-8')
+    temp = target.with_name(target.name + '.tmp')
+    try:
+        temp.write_text(text, encoding='utf-8')
+        os.replace(temp, target)
+    except OSError:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
     return target
 
 
@@ -114,16 +127,30 @@ def export_zip(target: Path, reports_dir: Path, summary_text: str) -> Path:
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     reports_dir = Path(reports_dir)
-    with zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr('summary.md', summary_text)
-        for name in (names.REPORT, names.ADDITION, names.JOURNAL,
-                     names.FIXLOG, names.FIXLIST, names.DEEP):
-            source = reports_dir / name
-            if source.is_file():
-                archive.write(source, arcname=name)
-        backup = latest_backup(reports_dir)
-        if backup is not None:
-            manifest = backup / 'manifest.json'
-            if manifest.is_file():
-                archive.write(manifest, arcname=f'backup/{manifest.name}')
+    sources = []
+    for name in (names.REPORT, names.ADDITION, names.JOURNAL,
+                 names.FIXLOG, names.FIXLIST, names.DEEP):
+        source = reports_dir / name
+        if source.is_file():
+            sources.append(source)
+    if target.resolve() in {source.resolve() for source in sources}:
+        raise ValueError('нельзя сохранять архив поверх файла, который в него входит')
+    temp = target.with_name(target.name + '.tmp')
+    try:
+        with zipfile.ZipFile(temp, 'w', zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr('summary.md', summary_text)
+            for source in sources:
+                archive.write(source, arcname=source.name)
+            backup = latest_backup(reports_dir)
+            if backup is not None:
+                manifest = backup / 'manifest.json'
+                if manifest.is_file():
+                    archive.write(manifest, arcname=f'backup/{manifest.name}')
+        os.replace(temp, target)
+    except Exception:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
     return target

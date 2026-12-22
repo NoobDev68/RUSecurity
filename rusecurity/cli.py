@@ -29,6 +29,16 @@ def _scan(args: argparse.Namespace) -> int:
         print(f'       {result.deep} (тщательных находок: {result.deep_count})')
     print(f'Записей в отчёте: {result.entries}')
     if args.summary:
+        summary_path = Path(args.summary).resolve()
+        outputs = {Path(result.report).resolve()}
+        if result.addition:
+            outputs.add(Path(result.addition).resolve())
+        if result.deep:
+            outputs.add(Path(result.deep).resolve())
+        if summary_path in outputs:
+            print('Ошибка: --summary не может совпадать с отчётом сканирования.',
+                  file=sys.stderr)
+            return 1
         Path(args.summary).write_text(json.dumps({
             'report': str(result.report),
             'addition': str(result.addition) if result.addition else None,
@@ -44,12 +54,22 @@ def _analyze(args: argparse.Namespace) -> int:
     report = Path(args.report)
     addition = Path(args.addition) if args.addition else analyzer.resolve_addition(report)
     deep_path = Path(args.deep) if args.deep else report.parent / names.DEEP
+    has_deep = deep_path.is_file()
+    from .core.scanner import ScanOptions
     result = analyzer.analyze(report, addition,
-                              deep_path=deep_path if deep_path.is_file() else None)
+                              options=ScanOptions(deep=has_deep),
+                              deep_path=deep_path if has_deep else None)
     if not result.text:
         print('Подозрительных записей не найдено — fixlist не нужен.', file=sys.stderr)
         return 0
     if args.output:
+        inputs = {report.resolve()}
+        if addition is not None:
+            inputs.add(addition.resolve())
+        if Path(args.output).resolve() in inputs:
+            print('Ошибка: --output не может совпадать с входным отчётом.',
+                  file=sys.stderr)
+            return 1
         analyzer.save_fixlist(result.text, Path(args.output))
         print(f'fixlist сохранён: {args.output}', file=sys.stderr)
     else:
@@ -60,6 +80,7 @@ def _analyze(args: argparse.Namespace) -> int:
 
 def _hardening(args: argparse.Namespace) -> int:
     from .core import hardening
+    from .fixer import Fixer
 
     issues = hardening.evaluate()
     if not issues:
@@ -90,12 +111,19 @@ def _hardening(args: argparse.Namespace) -> int:
         print('\nАвтоматически исправлять нечего.')
         return 0
 
+    text = hardening.compose_fixlist(selected)
+    if args.dry_run:
+        report = Fixer(Path('.'), Path('.'), dry_run=True).run(text)
+        _print_outcomes(report)
+        return 0
+    if not args.yes and not _confirm():
+        print('Отменено.', file=sys.stderr)
+        return 1
     target = config.reports_dir(config.load()) / names.FIXLIST
-    target.write_text(hardening.compose_fixlist(selected), encoding='utf-8',
-                      newline='')
+    target.write_text(text, encoding='utf-8', newline='')
     print(f'\nfixlist проверки безопасности: {target}')
-    apply_args = argparse.Namespace(fixlist=str(target), dry_run=args.dry_run,
-                                    yes=args.yes, reboot=False, log=args.log,
+    apply_args = argparse.Namespace(fixlist=str(target), dry_run=False,
+                                    yes=True, reboot=args.reboot, log=args.log,
                                     backup_dir=args.backup_dir, hosts=None,
                                     no_restore_point=args.no_restore_point)
     return _apply(apply_args)
@@ -137,10 +165,17 @@ def _apply(args: argparse.Namespace) -> int:
     log_path = Path(args.log) if args.log else fixlist.with_name(names.FIXLOG)
     backup = Path(args.backup_dir) if args.backup_dir else (
         fixlist.parent / names.BACKUPS / datetime.now().strftime('%Y%m%d_%H%M%S'))
+    if log_path.resolve() == (backup / 'manifest.json').resolve():
+        print('Ошибка: журнал исправления не может быть manifest.json — '
+              'откат будет потерян.', file=sys.stderr)
+        return 1
 
     if not elevate.is_admin():
         print('Требуются права администратора — запрашиваю UAC...', file=sys.stderr)
-        code = _apply_elevated(fixlist, log_path, backup, args.no_restore_point)
+        log_path.unlink(missing_ok=True)
+        code = _apply_elevated(fixlist, log_path, backup,
+                               no_restore_point=args.no_restore_point,
+                               reboot=args.reboot, hosts=args.hosts)
         return code
 
     report = Fixer(backup, log_path, allow_reboot=args.reboot,
@@ -155,12 +190,18 @@ def _apply(args: argparse.Namespace) -> int:
 
 
 def _apply_elevated(fixlist: Path, log_path: Path, backup: Path,
-                    no_restore_point: bool = False) -> int:
+                    no_restore_point: bool = False, reboot: bool = False,
+                    hosts: str | None = None) -> int:
     from .fixer import elevate
-    args = ['apply', str(fixlist), '--yes', '--log', str(log_path),
-            '--backup-dir', str(backup)]
+    args = ['apply', str(fixlist.resolve()), '--yes',
+            '--log', str(log_path.resolve()),
+            '--backup-dir', str(backup.resolve())]
     if no_restore_point:
         args.append('--no-restore-point')
+    if reboot:
+        args.append('--reboot')
+    if hosts:
+        args += ['--hosts', str(Path(hosts).resolve())]
     ok, code, message = elevate.run_elevated(args)
     if not ok:
         print(message, file=sys.stderr)
@@ -230,7 +271,7 @@ def _restore(args: argparse.Namespace) -> int:
         backup.with_name('restore-log.txt')
     if not elevate.is_admin():
         print('Требуются права администратора — запрашиваю UAC...', file=sys.stderr)
-        child_args = ['restore', str(backup), '--yes']
+        child_args = ['restore', str(backup.resolve()), '--yes']
         for item_id in ids:
             child_args += ['--item', str(item_id)]
         ok, code, message = elevate.run_elevated(child_args)
@@ -245,7 +286,7 @@ def _restore(args: argparse.Namespace) -> int:
     failed = 0
     for entry, status in results:
         print(f'  [{status}] {entry.original}')
-        if status.startswith('failed'):
+        if status != 'done':
             failed += 1
     print(f'Журнал: {log_path}')
     return 1 if failed else 0
@@ -302,6 +343,8 @@ def build_parser() -> argparse.ArgumentParser:
                           help='показывать пояснения к проверкам')
     hardening.add_argument('--log', help='куда писать журнал')
     hardening.add_argument('--backup-dir', help='куда складывать бэкапы')
+    hardening.add_argument('--reboot', action='store_true',
+                           help='перезагрузить по завершении, если требуется')
     hardening.add_argument('--no-restore-point', action='store_true',
                            help='не создавать точку восстановления')
     hardening.set_defaults(func=_hardening)

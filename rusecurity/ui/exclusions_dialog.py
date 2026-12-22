@@ -62,7 +62,7 @@ class ExclusionsDialog(QDialog):
         self._add = QLineEdit()
         self._add.setPlaceholderText(i18n.tr('Добавить маску, например *реклама*'))
         self._add.returnPressed.connect(self._accept_add)
-        add_btn = QPushButton('Добавить')
+        add_btn = QPushButton(i18n.tr('Добавить'))
         add_btn.setObjectName('Secondary')
         add_btn.clicked.connect(self._accept_add)
         add_row.addWidget(self._add, 1)
@@ -106,6 +106,8 @@ class ExclusionsDialog(QDialog):
             item.setCheckState(Qt.CheckState.Unchecked)
             item.setToolTip(text)
             self._table.setItem(row, 0, item)
+            self._remove.setEnabled(True)
+            self._clear.setEnabled(True)
         self._add.clear()
 
     def _accept_remove(self) -> None:

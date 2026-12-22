@@ -1,5 +1,6 @@
 """Парсинг отчётов rusecurity-report.txt / rusecurity-add.txt и файлов fixlist.txt."""
 
+import codecs
 import os
 import re
 from typing import Dict, List, Optional, Tuple
@@ -135,7 +136,7 @@ def detect_encoding(filepath) -> str:
     if raw[:2] in BOM_UTF16:
         return 'utf-16'
     try:
-        raw.decode('utf-8')
+        codecs.getincrementaldecoder('utf-8')().decode(raw, final=False)
         return 'utf-8'
     except UnicodeDecodeError:
         return 'cp1251'

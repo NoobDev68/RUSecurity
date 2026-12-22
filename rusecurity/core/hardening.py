@@ -456,6 +456,7 @@ class Issue:
     reboot: bool = False
     # Входит в набор «Рекомендовано»: важное исправление без побочных эффектов.
     recommended: bool = False
+    fixable: bool = False
 
     @property
     def manual(self) -> bool:
@@ -509,6 +510,7 @@ def _issue(rule: Rule, value: object) -> Issue:
         command=rule.command,
         reboot=rule.reboot,
         recommended=rule.recommended and rule.fixable,
+        fixable=rule.fixable,
     )
 
 
@@ -581,6 +583,7 @@ def rule_preview() -> List[Issue]:
         severity=rule.severity,
         current='—',
         expected=_expected_label(rule),
+        fixable=rule.fixable,
         note=rule.note,
         risk=rule.risk,
         how_to=rule.how_to,

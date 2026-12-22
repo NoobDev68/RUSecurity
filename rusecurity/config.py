@@ -45,8 +45,16 @@ def save(config: Dict[str, str]) -> None:
 
 def reports_dir(config: Dict[str, str]) -> Path:
     path = Path(config.get('reports_dir') or REPORTS_DIR)
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    if not path.is_absolute():
+        path = APP_DIR / path
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+    except OSError:
+        if path == REPORTS_DIR:
+            raise
+        REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        return REPORTS_DIR
 
 
 def resource_path(*parts: str) -> Path:

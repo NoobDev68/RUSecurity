@@ -12,7 +12,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 from PySide6.QtCore import Qt, QProcess, QUrl
 from PySide6.QtGui import QDesktopServices, QTextCursor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog,
     QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu,
     QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
     QSizePolicy, QSpacerItem, QStackedWidget, QTableWidget, QTableWidgetItem,
@@ -283,6 +283,105 @@ class ScanPage(QWidget):
                 'Права: пользователь — BCD, часть служб и журналы будут недоступны. '
                 'Запустите программу от имени администратора.'))
 
+    def snapshot_state(self) -> dict:
+        """Состояние экрана для сохранения при смене языка интерфейса."""
+        selected = []
+        for row, finding in enumerate(self._rows):
+            item = self._table.item(row, 0)
+            if (item is not None and not finding.manual
+                    and item.checkState() == Qt.CheckState.Checked):
+                selected.append(snapshot.key(finding))
+        return {
+            'options': {name: box.isChecked()
+                        for name, box in self._option_boxes.items()},
+            'deep': self._deep.isChecked(),
+            'findings': list(self._all_findings),
+            'recommended': dict(self._recommended),
+            'last_bundle': self._last_bundle,
+            'stale': self._stale,
+            'new_count': self._new_count,
+            'gone_count': self._gone_count,
+            'new_keys': set(self._new_keys),
+            'only_new': self._only_new.isChecked(),
+            'search': self._search.text(),
+            'category': self._category.currentData(),
+            'selected': selected,
+            'stack': self._stack.currentIndex(),
+            'directives': {
+                'restore': self._restore_point.isChecked(),
+                'close': self._close_processes.isChecked(),
+                'empty': self._empty_temp.isChecked(),
+                'browser': self._browser_cache.isChecked(),
+                'reboot': self._reboot.isChecked(),
+            },
+            'summary_shown': not self._summary.isHidden(),
+            'result_status': self._result_status.text(),
+            'hint': self._results_hint.text(),
+        }
+
+    def restore_state(self, state: dict) -> None:
+        for name, box in self._option_boxes.items():
+            if name in state.get('options', {}):
+                box.setChecked(bool(state['options'][name]))
+        self._deep.setChecked(bool(state.get('deep')))
+        options = state.get('directives', {})
+        self._restore_point.setChecked(bool(options.get('restore', True)))
+        self._close_processes.setChecked(bool(options.get('close')))
+        self._empty_temp.setChecked(bool(options.get('empty')))
+        self._browser_cache.setChecked(bool(options.get('browser')))
+        self._reboot.setChecked(bool(options.get('reboot')))
+        bundle = state.get('last_bundle')
+        self._last_bundle = bundle
+        self._all_findings = list(state.get('findings', []))
+        self._recommended = dict(state.get('recommended', {}))
+        self._stale = bool(state.get('stale'))
+        self._new_count = int(state.get('new_count', 0))
+        self._gone_count = int(state.get('gone_count', 0))
+        self._new_keys = set(state.get('new_keys', set()))
+        self._only_new.setEnabled(bool(self._new_keys))
+        self._only_new.blockSignals(True)
+        self._only_new.setChecked(bool(state.get('only_new')))
+        self._only_new.blockSignals(False)
+        self._refresh_results(reset_directives=False)
+        selected = set(state.get('selected', []))
+        if selected:
+            self._table.blockSignals(True)
+            for row, finding in enumerate(self._rows):
+                if finding.manual:
+                    continue
+                item = self._table.item(row, 0)
+                if item is not None and snapshot.key(finding) in selected:
+                    item.setCheckState(Qt.CheckState.Checked)
+            self._table.blockSignals(False)
+        category = state.get('category')
+        if category is not None:
+            index = self._category.findData(category)
+            if index >= 0:
+                self._category.setCurrentIndex(index)
+        self._search.setText(str(state.get('search') or ''))
+        self._apply_filter()
+        self._result_status.setText(str(state.get('result_status') or ''))
+        self._set_results_hint(str(state.get('hint') or ''))
+        if bundle is not None:
+            duration = i18n.decimal(bundle.duration)
+            result = bundle.result
+            addition_ui = (i18n.tr(', {count} в дополнительном',
+                                   count=result.addition_entries)
+                           if result.addition else '')
+            self._summary.setText(i18n.tr(
+                'Собрано записей: {entries} в основном отчёте{addition} · '
+                'время: {seconds} с',
+                entries=result.entries, addition=addition_ui, seconds=duration))
+            self._summary.setVisible(bool(state.get('summary_shown', True)))
+            self._export.setEnabled(True)
+            self._status.setText(i18n.tr('Сканирование завершено за {seconds} с.',
+                                         seconds=duration))
+        else:
+            self._summary.setVisible(False)
+            self._export.setEnabled(False)
+        self._stack.setCurrentIndex(int(state.get('stack', 0)))
+        self._update_fix_state()
+
     # --- экран результатов ------------------------------------------------
     def _build_results(self) -> QWidget:
         view = QWidget()
@@ -501,6 +600,11 @@ class ScanPage(QWidget):
         status_row = QHBoxLayout()
         status_row.setSpacing(14)
         status_row.addWidget(self._result_status, 1)
+        self._stop_inline = QPushButton('Остановить')
+        self._stop_inline.setObjectName('Secondary')
+        self._stop_inline.setVisible(False)
+        self._stop_inline.clicked.connect(self.stop_scan)
+        status_row.addWidget(self._stop_inline)
         status_row.addWidget(self._result_progress)
         layout.addLayout(status_row)
         self._results_hint = QLabel('')
@@ -551,6 +655,8 @@ class ScanPage(QWidget):
         if in_place:
             self._result_status.setText(i18n.tr('Сканирование...'))
             self._result_progress.setVisible(True)
+            self._stop_inline.setVisible(True)
+            self._stop_inline.setEnabled(True)
             self._rescan.setEnabled(False)
             self._update_fix_state()
             self._show_results()
@@ -576,6 +682,7 @@ class ScanPage(QWidget):
         if self._scan_worker and self._scan_worker.isRunning():
             self._scan_worker.cancel()
             self._stop.setEnabled(False)
+            self._stop_inline.setEnabled(False)
             self._status.setText(i18n.tr('Останавливаю…'))
             self._log('Сканирование останавливается по запросу пользователя')
 
@@ -589,9 +696,12 @@ class ScanPage(QWidget):
         if self._inplace_scan:
             self._inplace_scan = False
             self._result_progress.setVisible(False)
+            self._stop_inline.setVisible(False)
             self._result_status.setText(text)
             self._rescan.setEnabled(True)
             self._update_fix_state()
+            self._log('Сканирование отменено пользователем')
+            return
         self._log('Сканирование отменено пользователем')
         self.show_form()
 
@@ -628,6 +738,7 @@ class ScanPage(QWidget):
         if self._inplace_scan:
             self._inplace_scan = False
             self._result_progress.setVisible(False)
+            self._stop_inline.setVisible(False)
             self._result_status.setText(i18n.tr(
                 'Сканирование завершено за {seconds} с.', seconds=duration))
             self._rescan.setEnabled(True)
@@ -677,8 +788,16 @@ class ScanPage(QWidget):
         self._export.setEnabled(True)
         self._show_results()
 
-    def _refresh_results(self, reset_directives: bool = False) -> None:
+    def _refresh_results(self, reset_directives: bool = False,
+                         preserve_selection: bool = False) -> None:
         """Пересобрать таблицу с учётом исключений и текущих фильтров."""
+        checked = set()
+        if preserve_selection:
+            for row, finding in enumerate(self._rows):
+                item = self._table.item(row, 0)
+                if (item is not None and not finding.manual
+                        and item.checkState() == Qt.CheckState.Checked):
+                    checked.add(snapshot.key(finding))
         items = exclusions.load(config.reports_dir(config.load()))
         self._findings = [finding for finding in self._all_findings
                           if not exclusions.contains(items, finding.text)
@@ -688,6 +807,14 @@ class ScanPage(QWidget):
                                  or (finding.fix and exclusions.contains(items, finding.fix))]
         self._populate_categories()
         self._fill_results(self._findings)
+        if checked:
+            self._table.blockSignals(True)
+            for row, finding in enumerate(self._rows):
+                item = self._table.item(row, 0)
+                if (item is not None and not finding.manual
+                        and snapshot.key(finding) in checked):
+                    item.setCheckState(Qt.CheckState.Checked)
+            self._table.blockSignals(False)
         counts = Counter(finding.category for finding in self._findings)
         summary = ''
         if counts:
@@ -759,6 +886,7 @@ class ScanPage(QWidget):
         if inplace:
             self._inplace_scan = False
             self._result_progress.setVisible(False)
+            self._stop_inline.setVisible(False)
             self._result_status.setText(text)
             self._rescan.setEnabled(True)
             self._update_fix_state()
@@ -778,6 +906,10 @@ class ScanPage(QWidget):
             assessment, basis = _finding_assessment(finding)
             if finding.note:
                 basis = finding.note
+            status_raw = ('только вручную' if finding.manual
+                          else ('рекомендуется' if finding.recommended
+                                else 'требует решения пользователя'))
+            status_text = i18n.tr(status_raw)
             check = QTableWidgetItem('—' if finding.manual else '')
             flags = (Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
             if not finding.manual:
@@ -791,11 +923,9 @@ class ScanPage(QWidget):
             badge.setData(AssessmentDelegate.ROLE, assessment)
             badge.setToolTip(i18n.tr(
                 'Класс: {assessment}\nСтатус: {status}\nОснование: {basis}',
-                assessment=assessment,
-                status=('только вручную' if finding.manual
-                        else ('рекомендуется' if finding.recommended
-                              else 'требует решения пользователя')),
-                basis=basis))
+                assessment=i18n.tr(assessment),
+                status=status_text,
+                basis=i18n.tr(basis)))
             self._table.setItem(row, 1, badge)
             if finding.manual:
                 action_text = i18n.tr('только вручную')
@@ -810,9 +940,9 @@ class ScanPage(QWidget):
             text = QTableWidgetItem(finding.text)
             tooltip_basis = finding.note or basis
             tooltip = (f'{finding.text}\n'
-                       f'{i18n.tr("Класс: {assessment}", assessment=assessment)}\n'
-                       f'{i18n.tr("Статус: {status}", status=("только вручную" if finding.manual else ("рекомендуется" if finding.recommended else "требует решения пользователя")))}\n'
-                       f'{i18n.tr("Основание: {basis}", basis=tooltip_basis)}')
+                       f'{i18n.tr("Класс: {assessment}", assessment=i18n.tr(assessment))}\n'
+                       f'{i18n.tr("Статус: {status}", status=status_text)}\n'
+                       f'{i18n.tr("Основание: {basis}", basis=i18n.tr(tooltip_basis))}')
             for item in (badge, category, text):
                 item.setToolTip(tooltip)
             self._table.setItem(row, 2, category)
@@ -846,6 +976,7 @@ class ScanPage(QWidget):
             haystack = ' '.join((
                 finding.text, finding.category, i18n.tr(finding.category),
                 _finding_assessment(finding)[0],
+                i18n.tr(_finding_assessment(finding)[0]),
                 finding.kind_label, i18n.tr(finding.kind_label),
                 finding.note, finding.fix)).casefold()
             visible = ((not query or query in haystack)
@@ -861,10 +992,13 @@ class ScanPage(QWidget):
                 'Показано: {shown} из {total}', shown=shown, total=len(self._rows)))
         else:
             self._filter_info.setText('')
+        self._update_fix_state()
 
     def _selected(self) -> List[analyzer.Finding]:
         selected: List[analyzer.Finding] = []
         for row, finding in enumerate(self._rows):
+            if self._table.isRowHidden(row):
+                continue
             item = self._table.item(row, 0)
             if item is None or finding.manual:
                 continue
@@ -875,8 +1009,10 @@ class ScanPage(QWidget):
     def _update_fix_state(self, *_args) -> None:
         running = bool(self._inplace_scan
                        or (self._fix_worker and self._fix_worker.isRunning()))
-        has_findings = (any(not finding.manual for finding in self._rows)
-                        and not self._stale)
+        has_findings = (
+            any(not finding.manual and not self._table.isRowHidden(row)
+                for row, finding in enumerate(self._rows))
+            and not self._stale)
         selected = bool(self._selected())
         self._recommend.setEnabled(has_findings and not running)
         self._mark_all.setEnabled(has_findings and not running)
@@ -903,7 +1039,8 @@ class ScanPage(QWidget):
             return
         self._table.blockSignals(True)
         for row, finding in enumerate(self._rows):
-            if finding.manual or not finding.recommended:
+            if (finding.manual or not finding.recommended
+                    or self._table.isRowHidden(row)):
                 continue
             item = self._table.item(row, 0)
             if item is not None:
@@ -935,7 +1072,7 @@ class ScanPage(QWidget):
     def mark_all(self) -> None:
         self._table.blockSignals(True)
         for row, finding in enumerate(self._rows):
-            if finding.manual:
+            if finding.manual or self._table.isRowHidden(row):
                 continue
             item = self._table.item(row, 0)
             if item is not None:
@@ -948,7 +1085,9 @@ class ScanPage(QWidget):
 
     def unmark_all(self) -> None:
         self._table.blockSignals(True)
-        for row in range(self._table.rowCount()):
+        for row, finding in enumerate(self._rows):
+            if self._table.isRowHidden(row):
+                continue
             item = self._table.item(row, 0)
             if item is not None and item.flags() & Qt.ItemFlag.ItemIsUserCheckable:
                 item.setCheckState(Qt.CheckState.Unchecked)
@@ -967,22 +1106,21 @@ class ScanPage(QWidget):
                                [finding.fix or finding.text for finding in selected])
         self._log(f'Исключено элементов: {added}')
         self._result_status.setText(i18n.tr('Исключено: {count}', count=added))
-        self._refresh_results()
+        self._refresh_results(preserve_selection=True)
 
     def _exclude_one(self, finding: analyzer.Finding) -> None:
         added = exclusions.add(config.reports_dir(config.load()),
                                [finding.fix or finding.text])
         self._log(f'Исключён элемент: {finding.text[:120]} ({added})')
         self._result_status.setText(i18n.tr('Исключено: {count}', count=added))
-        self._refresh_results()
+        self._refresh_results(preserve_selection=True)
 
     def manage_exclusions(self) -> None:
         if self._running():
             return
         reports = config.reports_dir(config.load())
         dialog = ExclusionsDialog(exclusions.load(reports), self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
+        dialog.exec()
         if dialog.added:
             exclusions.add(reports, dialog.added)
             self._log(f'Добавлено в исключения: {len(dialog.added)}')
@@ -992,7 +1130,7 @@ class ScanPage(QWidget):
         else:
             removed = exclusions.remove(reports, dialog.removed)
             self._log(f'Возвращено из исключений: {removed}')
-        self._refresh_results()
+        self._refresh_results(preserve_selection=True)
 
     def _show_context_menu(self, pos) -> None:
         if self._running():
@@ -1099,8 +1237,13 @@ class ScanPage(QWidget):
         if not filename:
             return
         try:
-            target = report_export.export_markdown(Path(filename), self._summary_text())
-        except OSError as exc:
+            reports = config.reports_dir(config.load())
+            protected = [reports / name for name in (
+                names.REPORT, names.ADDITION, names.JOURNAL, names.FIXLOG,
+                names.FIXLIST, names.DEEP)]
+            target = report_export.export_markdown(
+                Path(filename), self._summary_text(), protected=protected)
+        except (OSError, ValueError) as exc:
             QMessageBox.critical(self, i18n.tr('Не удалось сохранить сводку'),
                                  str(exc))
             return
@@ -1120,7 +1263,7 @@ class ScanPage(QWidget):
             target = report_export.export_zip(
                 Path(filename), config.reports_dir(config.load()),
                 self._summary_text())
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             QMessageBox.critical(self, i18n.tr('Не удалось сохранить архив'),
                                  str(exc))
             return

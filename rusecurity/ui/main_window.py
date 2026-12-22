@@ -36,7 +36,9 @@ class MainWindow(QMainWindow):
         status.setStyleSheet('QStatusBar { background: #0B0E12; color: #8A93A6; }')
         self.setStatusBar(status)
         rights = 'администратор' if self._is_admin() else 'пользователь'
-        self.append_log(f'RUSecurity {__version__} запущен, права: {rights}')
+        self.append_log(i18n.tr(
+            'RUSecurity {version} запущен, права: {rights}',
+            version=__version__, rights=i18n.tr(rights)))
 
     def _build_central(self, index: int) -> None:
         central = QWidget()
@@ -176,9 +178,13 @@ class MainWindow(QMainWindow):
             self._sync_lang_buttons()
             return
         index = self.pages.currentIndex()
+        scan_state = self.scan_page.snapshot_state()
+        hardening_state = self.hardening_page.snapshot_state()
         old = self.centralWidget()
         i18n.set_language(code)
         self._build_central(index)
+        self.scan_page.restore_state(scan_state)
+        self.hardening_page.restore_state(hardening_state)
         if old is not None:
             old.deleteLater()
         self.append_log(i18n.tr('Язык интерфейса: {name}',

@@ -286,7 +286,7 @@ def test_scan_collects_intercepts_without_deep(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(
         scanner.deep, 'collect_quick',
-        lambda users=(): [deep.DeepItem('Тест', 'перехват')])
+        lambda users=(), cancel=None: [deep.DeepItem('Тест', 'перехват')])
     monkeypatch.setattr(
         scanner.deep, 'collect', lambda ctx: calls.append('deep') or [])
     path, count = scanner._collect_extra(

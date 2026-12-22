@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -35,25 +36,31 @@ def load_entries(reports_dir: Path) -> List[QuarantineEntry]:
     """Все записи карантина из Reports/Backups/*/manifest.json."""
     entries: List[QuarantineEntry] = []
     for manifest in sorted(Path(reports_dir).glob('Backups/*/manifest.json'), reverse=True):
-        try:
-            data = json.loads(manifest.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
+        entries.extend(_entries_from_manifest(manifest))
+    return entries
+
+
+def _entries_from_manifest(manifest: Path) -> List[QuarantineEntry]:
+    try:
+        data = json.loads(manifest.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return []
+    backup = manifest.parent
+    entries: List[QuarantineEntry] = []
+    for item in data.get('items', []):
+        if not isinstance(item, dict):
             continue
-        backup = manifest.parent
-        for item in data.get('items', []):
-            if not isinstance(item, dict):
-                continue
-            try:
-                entries.append(QuarantineEntry(
-                    manifest=manifest,
-                    backup=backup,
-                    item_id=int(item.get('id', 0)),
-                    kind=str(item.get('kind', 'file')),
-                    original=str(item.get('original', '')),
-                    stored=backup / str(item.get('stored', '')),
-                ))
-            except (TypeError, ValueError):
-                continue
+        try:
+            entries.append(QuarantineEntry(
+                manifest=manifest,
+                backup=backup,
+                item_id=int(item.get('id', 0)),
+                kind=str(item.get('kind', 'file')),
+                original=str(item.get('original', '')),
+                stored=backup / str(item.get('stored', '')),
+            ))
+        except (TypeError, ValueError):
+            continue
     return entries
 
 
@@ -149,7 +156,7 @@ def _restore_file(entry: QuarantineEntry) -> str:
     target = Path(entry.original)
     if target.exists():
         # Не затираем то, что появилось после исправления: убираем в бэкап.
-        displaced = entry.backup / 'replaced' / entry.stored.name
+        displaced = _free_path(entry.backup / 'replaced' / entry.stored.name)
         try:
             displaced.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(target), str(displaced))
@@ -161,6 +168,18 @@ def _restore_file(entry: QuarantineEntry) -> str:
         return 'done'
     except (OSError, shutil.Error) as exc:
         return f'failed: {exc}'
+
+
+def _free_path(target: Path) -> Path:
+    """Свободное имя для вытесненного файла: существующие не перезаписываем."""
+    if not target.exists():
+        return target
+    index = 1
+    while True:
+        candidate = target.with_name(f'{target.stem}_{index}{target.suffix}')
+        if not candidate.exists():
+            return candidate
+        index += 1
 
 
 def _restore_edited_file(entry: QuarantineEntry) -> str:
@@ -187,6 +206,17 @@ def _restore_hosts(entry: QuarantineEntry) -> str:
         shutil.copy2(entry.stored, target)
         return 'done'
     except (OSError, shutil.Error) as exc:
+        return f'failed: {exc}'
+
+
+def _restore_hosts_new(entry: QuarantineEntry) -> str:
+    """hosts не существовал до исправления — убрать созданный файл."""
+    target = Path(entry.original)
+    try:
+        if target.exists():
+            target.unlink()
+        return 'done'
+    except OSError as exc:
         return f'failed: {exc}'
 
 
@@ -236,6 +266,8 @@ def restore_entry(entry: QuarantineEntry) -> Tuple[QuarantineEntry, str]:
         status = _restore_ads(entry)
     elif entry.kind == 'hosts':
         status = _restore_hosts(entry)
+    elif entry.kind == 'hosts_new':
+        status = _restore_hosts_new(entry)
     elif entry.kind == 'task':
         status = _restore_task(entry)
     elif entry.kind == 'file_edit':
@@ -246,12 +278,24 @@ def restore_entry(entry: QuarantineEntry) -> Tuple[QuarantineEntry, str]:
 
 
 def restore_many(entries: List[QuarantineEntry], log_path: Path) -> List[Tuple[QuarantineEntry, str]]:
-    results = [restore_entry(entry) for entry in entries]
+    results: List[Tuple[QuarantineEntry, str]] = []
+    for entry in entries:
+        try:
+            _entry, status = restore_entry(entry)
+        except Exception as exc:  # noqa: BLE001 - одна запись не должна рвать пакет
+            status = f'failed: {exc}'
+        results.append((entry, status))
     lines = [f'RUSecurity — восстановление {datetime.now():%Y-%m-%d %H:%M:%S}', '']
     for entry, status in results:
         lines.append(f'[{status}] {entry.kind}: {entry.original}')
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\r\n')
+    removed: Dict[Path, Set[int]] = {}
+    for entry, status in results:
+        if status == 'done':
+            removed.setdefault(entry.manifest, set()).add(entry.item_id)
+    for manifest, ids in removed.items():
+        _prune_manifest(manifest, ids)
     return results
 
 
@@ -272,11 +316,16 @@ def _prune_manifest(manifest: Path, removed_ids: Set[int]) -> None:
             items.append(item)
     if items:
         data['items'] = items
+        temp = manifest.with_name(manifest.name + '.tmp')
         try:
-            manifest.write_text(json.dumps(data, ensure_ascii=False, indent=2),
-                                encoding='utf-8')
+            temp.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                            encoding='utf-8')
+            os.replace(temp, manifest)
         except OSError:
-            pass
+            try:
+                temp.unlink()
+            except OSError:
+                pass
         return
     try:
         manifest.unlink()
@@ -366,9 +415,7 @@ def resolve_entries(target: Path, ids: List[int]) -> List[QuarantineEntry]:
     """Найти записи по каталогу бэкапа или файлу манифеста."""
     target = Path(target)
     manifest = target if target.name == 'manifest.json' else target / 'manifest.json'
-    reports_dir = manifest.parent.parent.parent
-    entries = [entry for entry in load_entries(reports_dir)
-               if entry.manifest == manifest]
+    entries = _entries_from_manifest(manifest) if manifest.is_file() else []
     if ids:
         wanted = set(ids)
         entries = [entry for entry in entries if entry.item_id in wanted]

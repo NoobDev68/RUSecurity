@@ -109,6 +109,11 @@ class QuarantinePage(QWidget):
         return bool((self._worker and self._worker.isRunning())
                     or (self._delete_worker and self._delete_worker.isRunning()))
 
+    def showEvent(self, event) -> None:  # noqa: N802 - событие Qt
+        super().showEvent(event)
+        if not self._busy():
+            self.reload()
+
     def _set_busy(self, busy: bool) -> None:
         for button in (self._refresh, self._restore, self._delete, self._clear):
             button.setEnabled(not busy)

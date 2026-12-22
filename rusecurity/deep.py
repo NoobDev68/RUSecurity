@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -15,7 +16,7 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 from .core import winapi
@@ -308,7 +309,7 @@ def _risk(line: str, kind: str, category: str,
         return None
     recommended = missing or (score >= 5 and kind != act.SHORTCUT)
     if kind == act.SERVICE:
-        recommended = missing or (user_path and unsigned)
+        recommended = missing or (unsigned and _temp_download_path(path or command))
     if kind in (act.SHORTCUT, act.SHORTCUT_TARGET):
         recommended = missing
     evidence = ', '.join(flags) + f' (риск {score})'
@@ -466,12 +467,22 @@ def _policy_prefix(hive, base: str, view: int) -> str:
     return f'HKCU\\{base}'
 
 
-def _browser_policies() -> List[DeepItem]:
+def _browser_policies(users: Sequence[str] = ()) -> List[DeepItem]:
     result: List[DeepItem] = []
     seen = set()
+    sources = []
     for hive, base, browser in _POLICY_PATHS:
-        for view in (winapi.VIEW_64, winapi.VIEW_32):
-            prefix = _policy_prefix(hive, base, view)
+        if hive == winapi.HKLM:
+            sources.append((hive, base, browser, ''))
+        elif users:
+            sources.extend((winapi.HKU, f'{sid}\\{base}', browser,
+                            f'HKU\\{sid}\\{base}') for sid in users)
+        else:
+            sources.append((winapi.HKCU, base, browser, f'HKCU\\{base}'))
+    for hive, base, browser, hku_prefix in sources:
+        for view in ((winapi.VIEW_64,) if hive == winapi.HKU else
+                     (winapi.VIEW_64, winapi.VIEW_32)):
+            prefix = hku_prefix or _policy_prefix(hive, base, view)
             for name, value in winapi.read_values(hive, base, view).items():
                 if name not in _POLICY_NAMES:
                     continue
@@ -560,7 +571,7 @@ def _browser_shortcuts(ctx: ScanContext) -> List[DeepItem]:
                     category='Ярлыки браузеров', title=lnk,
                     evidence=f'аргументы: {_clip(arguments, 200)}',
                     fix_line=f'ShortcutClean: {lnk} -> {target} -> {cleaned}',
-                    kind=act.SHORTCUT_CLEAN, recommended=True,
+                    kind=act.SHORTCUT_CLEAN, recommended=False,
                     note='URL удаляется из аргументов ярлыка'))
     return result
 
@@ -706,12 +717,17 @@ _CLASS_SUBKEYS = (
     (winapi.HKCU, r'Software\Classes\Wow6432Node\Directory\shellex\ContextMenuHandlers'),
     (winapi.HKLM, r'Software\Classes\Wow6432Node\Directory\shellex\ContextMenuHandlers'),
 )
-_EXT_VALUE_PATHS = (
+_APPROVED_PATHS = (
     (winapi.HKLM, r'SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved'),
-    (winapi.HKLM, r'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellIconOverlayIdentifiers'),
-    (winapi.HKLM, r'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellExecuteHooks'),
     (winapi.HKLM, r'SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved'),
+)
+_OVERLAY_PATHS = (
+    (winapi.HKLM, r'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellIconOverlayIdentifiers'),
     (winapi.HKLM, r'SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Explorer\ShellIconOverlayIdentifiers'),
+)
+_HOOK_PATHS = (
+    (winapi.HKLM, r'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellExecuteHooks'),
+    (winapi.HKLM, r'SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Explorer\ShellExecuteHooks'),
 )
 
 
@@ -779,7 +795,6 @@ def _recent_files() -> List[DeepItem]:
     result: List[DeepItem] = []
     cutoff = time.time() - 7 * 24 * 60 * 60
     seen = set()
-    signatures = set()
     examined = 0
     roots = [os.environ.get(name, '') for name in
              ('TEMP', 'APPDATA', 'LOCALAPPDATA', 'ProgramData')]
@@ -792,8 +807,11 @@ def _recent_files() -> List[DeepItem]:
         if not root or not os.path.isdir(root):
             continue
         for folder, dirs, files in os.walk(root):
-            dirs[:] = [name for name in dirs if name.lower() not in skip_dirs
-                       and not name.lower().startswith('pytest-')]
+            dirs[:] = [name for name in dirs
+                       if name.lower() not in skip_dirs
+                       and not name.lower().startswith('pytest-')
+                       and not os.path.islink(os.path.join(folder, name))
+                       and not os.path.isjunction(os.path.join(folder, name))]
             for name in files:
                 if examined >= 20000 or len(result) >= 50:
                     return result
@@ -812,10 +830,6 @@ def _recent_files() -> List[DeepItem]:
                     continue
                 if stat.st_mtime < cutoff or stat.st_size > 50 * 1024 * 1024:
                     continue
-                signature = (name.casefold(), stat.st_size)
-                if signature in signatures:
-                    continue
-                signatures.add(signature)
                 if _signed(path):
                     continue
                 digest = _sha256(path) if stat.st_size <= 20 * 1024 * 1024 else ''
@@ -863,13 +877,14 @@ def _unquoted_services() -> List[DeepItem]:
 
 def _clsid_dll(clsid: str) -> str:
     for hive in (winapi.HKLM, winapi.HKCU):
-        for root in ('Software\\Classes\\CLSID',
-                     'Software\\Classes\\Wow6432Node\\CLSID'):
-            for suffix in ('InprocServer32', 'LocalServer32'):
-                raw = winapi.read_value(
-                    hive, f'{root}\\{clsid}\\{suffix}', '')
-                if isinstance(raw, str) and raw.strip():
-                    return raw.strip()
+        for view in (winapi.VIEW_64, winapi.VIEW_32):
+            for root in ('Software\\Classes\\CLSID',):
+                for suffix in ('InprocServer32', 'LocalServer32'):
+                    raw = winapi.read_value(
+                        hive, f'{root}\\{clsid}\\{suffix}', '',
+                        view=view)
+                    if isinstance(raw, str) and raw.strip():
+                        return raw.strip()
     return ''
 
 
@@ -924,14 +939,35 @@ def _shell_extensions() -> List[DeepItem]:
                 f'RegKey: HKLM\\{bho}\\{name}', act.REG_KEY)
             if item is not None:
                 result.append(item)
-    for hive, base in _EXT_VALUE_PATHS:
-        display_base = ('HKCU' if hive == winapi.HKCU else 'HKLM') + '\\' + base
+    for hive, base in _APPROVED_PATHS:
+        display_base = 'HKLM\\' + base
         for name, value in winapi.read_values(hive, base).items():
-            clsid = str(value)
+            clsid = str(name)
             item = _shell_extension_item(
-                f'{display_base}: [{name}]', clsid,
-                f'{display_base}: [{name}] {clsid}', act.REG_VALUE)
+                f'{display_base}: [{clsid}] {value}', clsid,
+                f'{display_base}: [{clsid}]', act.REG_VALUE)
             if item is not None:
+                item.recommended = False
+                result.append(item)
+    for hive, base in _OVERLAY_PATHS:
+        display_base = 'HKLM\\' + base
+        for name in winapi.enum_keys(hive, base):
+            clsid = winapi.read_value(hive, f'{base}\\{name}', '')
+            if not isinstance(clsid, str):
+                continue
+            item = _shell_extension_item(
+                f'{display_base}\\{name}', clsid,
+                f'RegKey: {display_base}\\{name}', act.REG_KEY)
+            if item is not None:
+                result.append(item)
+    for hive, base in _HOOK_PATHS:
+        display_base = 'HKLM\\' + base
+        for name in winapi.read_values(hive, base):
+            item = _shell_extension_item(
+                f'{display_base}: [{name}]', str(name),
+                f'{display_base}: [{name}]', act.REG_VALUE)
+            if item is not None:
+                item.recommended = False
                 result.append(item)
     return result
 
@@ -947,9 +983,10 @@ def _native_hosts() -> List[DeepItem]:
             else:
                 prefix = ('HKCU\\' if hive == winapi.HKCU else 'HKLM\\') + base
             for host in winapi.enum_keys(hive, base, view):
-                if (browser, host.lower()) in seen:
+                marker = (hive, view, browser, host.casefold())
+                if marker in seen:
                     continue
-                seen.add((browser, host.lower()))
+                seen.add(marker)
                 raw = winapi.read_value(hive, f'{base}\\{host}', '', view)
                 if not isinstance(raw, str) or not raw:
                     continue
@@ -969,7 +1006,6 @@ def _native_hosts() -> List[DeepItem]:
                 host_path = os.path.expandvars(host_path)
                 host_exists = bool(host_path) and os.path.isfile(host_path)
                 signed = _signed(host_path)
-                user_path = _user_path(host_path)
                 if host_exists and signed:
                     continue
                 missing = not manifest_exists or (bool(host_path) and not host_exists)
@@ -1201,8 +1237,10 @@ def _public_dns(server: str) -> bool:
     """Публичный DNS: статический частный обычно ставит VPN или роутер."""
     if not server:
         return False
-    if ':' in server:
-        return True
+    try:
+        return ipaddress.ip_address(server.strip('[]')).is_global
+    except ValueError:
+        pass
     return not _private_ip(server)
 
 
@@ -1227,27 +1265,32 @@ def _static_dns() -> List[DeepItem]:
         note='Частные DNS (VPN, роутер) не показываются')]
 
 
-def _network_settings() -> List[DeepItem]:
+def _network_settings(users: Sequence[str] = ()) -> List[DeepItem]:
     result: List[DeepItem] = []
     base = r'Software\Microsoft\Windows\CurrentVersion\Internet Settings'
-    pac = winapi.read_value(winapi.HKCU, base, 'AutoConfigURL')
-    if isinstance(pac, str) and pac.strip():
-        result.append(DeepItem(
-            category='Сеть', title=f'AutoConfigURL: {pac}',
-            evidence='Автонастройка прокси (PAC)',
-            fix_line=f'HKCU\\{base}: [AutoConfigURL] {pac}',
-            kind=act.REG_VALUE, recommended=False,
-            note='PAC может быть корпоративным'))
-    enabled = winapi.read_value(winapi.HKCU, base, 'ProxyEnable')
-    proxy = winapi.read_value(winapi.HKCU, base, 'ProxyServer')
-    if enabled and isinstance(proxy, str) and proxy.strip():
-        result.append(DeepItem(
-            category='Сеть', title=f'Прокси включён: {proxy}',
-            evidence='ProxyEnable=1',
-            fix_line=f'Reg: reg add "HKCU\\{base}" /v ProxyEnable '
-                     '/t REG_DWORD /d "0" /f',
-            kind=act.REG_SET, recommended=False,
-            note='Прокси может быть корпоративным'))
+    sources = ([(winapi.HKU, f'HKU\\{sid}', f'{sid}\\') for sid in users]
+               if users else [(winapi.HKCU, 'HKCU', '')])
+    for hive, hive_name, prefix in sources:
+        path = prefix + base
+        display = f'{hive_name}\\{base}'
+        pac = winapi.read_value(hive, path, 'AutoConfigURL')
+        if isinstance(pac, str) and pac.strip():
+            result.append(DeepItem(
+                category='Сеть', title=f'{display}: AutoConfigURL: {pac}',
+                evidence='Автонастройка прокси (PAC)',
+                fix_line=f'{display}: [AutoConfigURL] {pac}',
+                kind=act.REG_VALUE, recommended=False,
+                note='PAC может быть корпоративным'))
+        enabled = winapi.read_value(hive, path, 'ProxyEnable')
+        proxy = winapi.read_value(hive, path, 'ProxyServer')
+        if enabled and isinstance(proxy, str) and proxy.strip():
+            result.append(DeepItem(
+                category='Сеть', title=f'{display}: прокси включён: {proxy}',
+                evidence='ProxyEnable=1',
+                fix_line=f'Reg: reg add "{display}" /v "ProxyEnable" '
+                         '/t REG_DWORD /d "0" /f',
+                kind=act.REG_SET, recommended=False,
+                note='Прокси может быть корпоративным'))
     result.extend(_static_dns())
     try:
         completed = subprocess.run(
@@ -1336,7 +1379,8 @@ def _task_metadata() -> List[DeepItem]:
         result.append(DeepItem(
             category='Задачи', title=line, evidence='; '.join(evidence),
             fix_line=line, kind=act.TASK,
-            recommended=(masquerade or hidden_bad or temp_path
+            recommended=(masquerade or hidden_bad or suspicious_cmd
+                         or (temp_path and (not signed or not exists))
                          or (user_path and not signed and not exists)),
             note='Метаданные задачи; удаление с XML-бэкапом'))
     return result
@@ -1355,16 +1399,23 @@ def _powershell_json(script: str, timeout: int = 90):
     """Вывод PowerShell-скрипта, разобранный как JSON (None при ошибке)."""
     try:
         completed = subprocess.run(
-            [_resolve_tool('powershell.exe'), '-NoProfile',
+            [winapi.powershell_exe(), '-NoProfile',
              '-NonInteractive', '-Command', _PS_UTF8 + script],
             capture_output=True, timeout=timeout, creationflags=0x08000000)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.warning('PowerShell-проверка не выполнена: %s', exc)
         return None
-    if completed.returncode != 0 or not completed.stdout.strip():
+    if completed.returncode != 0:
+        detail = completed.stderr.decode('utf-8', errors='replace').strip()
+        log.warning('PowerShell-проверка завершилась с кодом %s: %s',
+                    completed.returncode, _clip(detail, 300))
+        return None
+    if not completed.stdout.strip():
         return None
     try:
         return json.loads(completed.stdout.decode('utf-8', errors='replace'))
-    except ValueError:
+    except ValueError as exc:
+        log.warning('Не удалось разобрать JSON PowerShell-проверки: %s', exc)
         return None
 
 
@@ -2065,6 +2116,7 @@ def _ps_profiles(ctx: ScanContext) -> List[DeepItem]:
                     title=str(path),
                     evidence='Подозрительные команды в профиле PowerShell',
                     fix_line=str(path), kind=act.FILE, recommended=False,
+                    classification=CLASS_REVIEW,
                     note='Профиль выполняется при запуске PowerShell; '
                          'удаление в карантин обратимо'))
     return result
@@ -2102,7 +2154,8 @@ _WINSOCK_CATALOGS = (
     r'SYSTEM\CurrentControlSet\Services\WinSock2\Parameters'
     r'\NameSpace_Catalog5\Catalog_Entries64',
 )
-_WINSOCK_PATH = re.compile(rb'[A-Za-z]:\\[^\x00]{2,240}?\.(?:dll|exe)',
+_WINSOCK_PATH = re.compile(
+    rb'(?:[A-Za-z]:\\|%[^%\x00]{1,80}%\\)[^\x00]{2,240}?\.(?:dll|exe)',
                            re.IGNORECASE)
 _URL_PROTOCOLS = ('http', 'https', 'ftp', 'mailto', 'ms-settings', 'ms-msdt',
                   'search-ms', 'ms-search', 'ms-windows-store',
@@ -2224,6 +2277,8 @@ def _winsock() -> List[DeepItem]:
                 continue
             seen.add(marker)
             problem = _suspicious_file(path)
+            if not problem and not _signed(path):
+                problem = 'файл не подписан'
             if not problem:
                 continue
             result.append(DeepItem(
@@ -2237,21 +2292,31 @@ def _winsock() -> List[DeepItem]:
     return result
 
 
-def _url_protocols() -> List[DeepItem]:
+def _url_protocols(users: Sequence[str] = ()) -> List[DeepItem]:
     """Обработчики URL-протоколов, запускающие неожиданную программу."""
     result: List[DeepItem] = []
-    for hive, hive_name in ((winapi.HKLM, 'HKLM'), (winapi.HKCU, 'HKCU')):
+    sources = [(winapi.HKLM, 'HKLM', '')]
+    if users:
+        sources += [(winapi.HKU, f'HKU\\{sid}', f'{sid}\\') for sid in users]
+    else:
+        sources.append((winapi.HKCU, 'HKCU', ''))
+    for hive, hive_name, prefix in sources:
         for protocol in _URL_PROTOCOLS:
-            key = f'SOFTWARE\\Classes\\{protocol}\\shell\\open\\command'
+            key = f'{prefix}SOFTWARE\\Classes\\{protocol}\\shell\\open\\command'
             command = winapi.read_value(hive, key, '')
             if not isinstance(command, str) or not command.strip():
                 continue
             path = _command_path(command)
             executable = os.path.basename(path).casefold()
             problem = _suspicious_file(path)
+            signed = _signed(path)
+            command_suspicious = bool(_SUSPICIOUS.search(command))
+            if (problem and signed and not command_suspicious
+                    and executable not in _SHELL_EXECUTABLES):
+                problem = ''
             if not problem and executable in _SHELL_EXECUTABLES:
                 problem = 'запускает командную оболочку'
-            if not problem and _SUSPICIOUS.search(command):
+            if not problem and command_suspicious:
                 problem = 'необычная команда'
             if not problem:
                 continue
@@ -2259,12 +2324,14 @@ def _url_protocols() -> List[DeepItem]:
             note = 'Обработчик протокола изменён; восстановите его вручную'
             kind = act.MANUAL
             recommended = False
-            if hive_name == 'HKCU':
-                fix_line = f'RegKey: HKCU\\SOFTWARE\\Classes\\{protocol}'
+            if hive_name != 'HKLM':
+                fix_line = (f'RegKey: {hive_name}\\SOFTWARE\\Classes\\'
+                            f'{protocol}')
                 kind = act.REG_KEY
-                recommended = True
                 note = ('Удаляется пользовательское переопределение протокола; '
-                        'системный обработчик остаётся')
+                        'системный обработчик остаётся. Проверьте перед '
+                        'исправлением: протокол мог зарегистрировать '
+                        'установленный вами браузер или клиент')
             result.append(DeepItem(
                 category='URL-протоколы',
                 title=f'{protocol} ({hive_name}): {_clip(command, 220)}',
@@ -2566,12 +2633,18 @@ def _system32_files(root: Optional[Path] = None) -> List[DeepItem]:
     return result
 
 
-def _restrictions() -> List[DeepItem]:
+def _restrictions(users: Sequence[str] = ()) -> List[DeepItem]:
     """Ограничительные политики, которыми малварь блокирует инструменты."""
     result: List[DeepItem] = []
-    for hive, hive_name in ((winapi.HKLM, 'HKLM'), (winapi.HKCU, 'HKCU')):
+    sources = [(winapi.HKLM, 'HKLM', '')]
+    if users:
+        sources += [(winapi.HKU, f'HKU\\{sid}', f'{sid}\\') for sid in users]
+    else:
+        sources.append((winapi.HKCU, 'HKCU', ''))
+    for hive, hive_name, prefix in sources:
         for base in _RESTRICTION_KEYS:
-            for name, value in winapi.read_values(hive, base).items():
+            path = prefix + base
+            for name, value in winapi.read_values(hive, path).items():
                 if name not in _RESTRICTION_VALUES:
                     continue
                 if isinstance(value, int) and value == 0:
@@ -2586,16 +2659,17 @@ def _restrictions() -> List[DeepItem]:
         explorer = (r'SOFTWARE\Microsoft\Windows\CurrentVersion'
                     r'\Policies\Explorer')
         for list_name in ('RestrictRun', 'DisallowRun'):
-            key = f'{explorer}\\{list_name}'
+            key = f'{prefix}{explorer}\\{list_name}'
             values = winapi.read_values(hive, key)
             if not values:
                 continue
             names = ', '.join(str(item) for item in values.values())
+            display_key = f'{hive_name}\\{explorer}\\{list_name}'
             result.append(DeepItem(
                 category='Ограничения системы',
-                title=f'{hive_name}\\{key}: {_clip(names, 200)}',
+                title=f'{display_key}: {_clip(names, 200)}',
                 evidence='список запрещённых к запуску программ',
-                fix_line=f'RegKey: {hive_name}\\{key}',
+                fix_line=f'RegKey: {display_key}',
                 kind=act.REG_KEY, recommended=False,
                 note='Проверьте список: удаление ключа разрешит запуск этих '
                      'программ'))
@@ -2714,7 +2788,6 @@ def _associations() -> List[DeepItem]:
     """Подмена ProgID и обработчика для исполняемых расширений."""
     result: List[DeepItem] = []
     classes = r'SOFTWARE\Classes'
-    system32 = os.path.expandvars(r'%SystemRoot%\System32')
     for ext, expected in _ASSOCIATION_EXPECTED.items():
         key = f'{classes}\\{ext}'
         current = winapi.read_value(winapi.HKLM, key, '')
@@ -2952,18 +3025,28 @@ def _run_ex_keys() -> List[DeepItem]:
     return result
 
 
-def _dotnet_startup_hooks() -> List[DeepItem]:
+def _dotnet_startup_hooks(users: Sequence[str] = ()) -> List[DeepItem]:
     """Переменная DOTNET_STARTUP_HOOKS."""
     result: List[DeepItem] = []
-    for hive, hive_name in ((winapi.HKLM, 'HKLM'), (winapi.HKCU, 'HKCU')):
-        value = winapi.read_value(hive, r'Environment', 'DOTNET_STARTUP_HOOKS')
+    machine = (r'SYSTEM\CurrentControlSet\Control\Session Manager'
+               + r'\Environment')
+    sources = [(winapi.HKLM, r'HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment',
+                machine)]
+    if users:
+        for sid in users:
+            sources.append((winapi.HKU, f'HKU\\{sid}\\Environment',
+                            f'{sid}\\Environment'))
+    else:
+        sources.append((winapi.HKCU, 'HKCU\\Environment', 'Environment'))
+    for hive, display, path in sources:
+        value = winapi.read_value(hive, path, 'DOTNET_STARTUP_HOOKS')
         if not isinstance(value, str) or not value.strip():
             continue
         result.append(DeepItem(
             category='Закрепление в .NET',
-            title=f'{hive_name}: {_clip(value, 220)}',
+            title=f'{display}: {_clip(value, 220)}',
             evidence='DOTNET_STARTUP_HOOKS загружает DLL в .NET-процессы',
-            fix_line=f'{hive_name}\\Environment: [DOTNET_STARTUP_HOOKS] {value}',
+            fix_line=f'{display}: [DOTNET_STARTUP_HOOKS] {value}',
             kind=act.REG_VALUE, recommended=False,
             note='Удаление переменной обратимо'))
     return result
@@ -3139,14 +3222,14 @@ def _autorun_traps(ctx: ScanContext) -> List[DeepItem]:
 # Третий элемент кортежа: принимает ли проверка список профилей пользователей.
 QUICK_CHECKS = (
     ('Быстро: Winsock', _winsock, False),
-    ('Быстро: URL-протоколы', _url_protocols, False),
+    ('Быстро: URL-протоколы', _url_protocols, True),
     ('Быстро: безопасный режим', _safe_boot, False),
     ('Быстро: KnownDLLs', _known_dlls, False),
     ('Быстро: кодеки', _codecs, False),
     ('Быстро: PUP-программы', _pup_programs, True),
     ('Быстро: битые записи программ', _broken_uninstall, True),
     ('Быстро: провайдеры', _providers, False),
-    ('Быстро: ограничения системы', _restrictions, False),
+    ('Быстро: ограничения системы', _restrictions, True),
     ('Быстро: пустые записи программ', _empty_uninstall_keys, True),
     ('Быстро: скрытые учётные записи', _hidden_accounts, False),
     ('Быстро: устаревшее ПО', _eol_software, True),
@@ -3158,15 +3241,18 @@ QUICK_CHECKS = (
     ('Быстро: AutoRun командной строки', _command_autorun, False),
     ('Быстро: App Paths', _app_paths, False),
     ('Быстро: RunEx', _run_ex_keys, False),
-    ('Быстро: .NET startup hooks', _dotnet_startup_hooks, False),
+    ('Быстро: .NET startup hooks', _dotnet_startup_hooks, True),
     ('Быстро: состояние Defender', _defender_status, False),
 )
 
 
-def collect_quick(users: Sequence[str] = ()) -> List[DeepItem]:
+def collect_quick(users: Sequence[str] = (),
+                  cancel: Optional[Callable[[], None]] = None) -> List[DeepItem]:
     """Проверки без тщательного сканирования; users — профили для Uninstall."""
     result: List[DeepItem] = []
     for label, check, with_users in QUICK_CHECKS:
+        if cancel is not None:
+            cancel()
         try:
             result.extend(check(users) if with_users else check())
         except Exception as exc:  # noqa: BLE001 - один раздел не должен рвать скан
@@ -3179,7 +3265,8 @@ def collect(ctx: ScanContext) -> List[DeepItem]:
     result: List[DeepItem] = []
     checks = (
         ('Тщательно: COM', _com_hijacks),
-        ('Тщательно: политики браузеров', lambda _ctx: _browser_policies()),
+        ('Тщательно: политики браузеров',
+         lambda _ctx: _browser_policies(_ctx.users())),
         ('Тщательно: политики Firefox', lambda _ctx: _firefox_policy_files()),
         ('Тщательно: ярлыки браузеров', _browser_shortcuts),
         ('Тщательно: SvcHost', lambda _ctx: _svchost_services()),
@@ -3194,7 +3281,7 @@ def collect(ctx: ScanContext) -> List[DeepItem]:
         ('Тщательно: Defender', lambda _ctx: _defender()),
         ('Тщательно: права расширений', lambda _ctx: _extension_permissions()),
         ('Тщательно: сетевые соединения', lambda _ctx: _network_connections()),
-        ('Тщательно: сеть', lambda _ctx: _network_settings()),
+        ('Тщательно: сеть', lambda _ctx: _network_settings(_ctx.users())),
         ('Тщательно: метаданные задач', lambda _ctx: _task_metadata()),
         ('Тщательно: все задачи', _all_tasks),
         ('Тщательно: устаревшая автозагрузка',
@@ -3229,12 +3316,25 @@ def collect(ctx: ScanContext) -> List[DeepItem]:
             raise
         except Exception as exc:  # noqa: BLE001 - один раздел не должен рвать скан
             log.warning('Тщательная проверка «%s» не выполнена: %s', label, exc)
-    seen = set()
+    seen = {}
     unique: List[DeepItem] = []
     for item in result:
-        marker = (item.category, item.fix_line or item.title)
+        if item.kind == act.TASK:
+            match = re.match(
+                r'Task:\s*(?:\{[0-9A-Fa-f-]+\}\s*-\s*)?(.+?)(?:\s*=>|$)',
+                item.title)
+            name = (re.sub(r'^.*?System32\\Tasks\\', '', match.group(1).strip(),
+                           flags=re.IGNORECASE).strip('\\').casefold()
+                    if match else '')
+            marker = ('task', name) if name else (
+                item.category, item.fix_line or item.title)
+        else:
+            marker = (item.category, item.fix_line or item.title)
         if marker in seen:
+            index = seen[marker]
+            if item.recommended and not unique[index].recommended:
+                unique[index] = item
             continue
-        seen.add(marker)
+        seen[marker] = len(unique)
         unique.append(item)
     return unique
