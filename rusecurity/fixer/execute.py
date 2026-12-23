@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, List, Optional
 
+from .. import names
 from ..core import winapi
 from . import actions as act
 from . import registry
@@ -81,6 +82,22 @@ def schedule_reboot(delay: int = 30) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return completed.returncode == 0
+
+
+def new_backup_dir(reports_dir: Path, moment: Optional[datetime] = None) -> Path:
+    """Уникальный каталог бэкапа: не переиспользует существующий."""
+    stamp = (moment or datetime.now()).strftime('%Y%m%d_%H%M%S')
+    parent = Path(reports_dir) / names.BACKUPS
+    parent.mkdir(parents=True, exist_ok=True)
+    index = 0
+    while True:
+        suffix = '' if index == 0 else f'_{index}'
+        candidate = parent / f'{stamp}{suffix}'
+        try:
+            candidate.mkdir()
+            return candidate
+        except FileExistsError:
+            index += 1
 
 
 def _delete_ads(path: str, stream: str) -> bool:

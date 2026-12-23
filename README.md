@@ -110,7 +110,10 @@ python -m pip install -r requirements-dev.txt
 python -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin `
   --runtime-tmpdir . --paths .runtime --name RUSecurity `
   --icon "$PWD\assets\RUSecurity.ico" --add-data "$PWD\assets;assets" `
+  --version-file "$PWD\packaging\version_info.txt" `
   --distpath dist --workpath build --specpath build RUSecurity.py
+$hash = (Get-FileHash dist\RUSecurity.exe -Algorithm SHA256).Hash.ToLower()
+"$hash *RUSecurity.exe" | Set-Content -Encoding ascii dist\SHA256SUMS.txt
 ```
 
 The asset path is absolute on purpose: with `--specpath build`, relative
@@ -122,6 +125,21 @@ sidebar falls back to a text label instead of the logo.
 
 If `--clean` fails with `PermissionError` on `build\...`, the folder still has
 the read-only attribute: run `attrib -R build /S /D` and build again.
+
+### Authenticode signing
+
+With a trusted code-signing PFX certificate, run after building:
+
+```powershell
+$env:RUSECURITY_PFX_PASSWORD = Read-Host -AsSecureString | ConvertFrom-SecureString -AsPlainText
+.\packaging\sign.ps1 -Exe dist\RUSecurity.exe -Pfx .\cert.pfx
+```
+
+The script locates `signtool.exe`, signs the exe with SHA-256 and updates
+`dist\SHA256SUMS.txt`. GitHub Actions enables the same step with the
+`WINDOWS_CERTIFICATE_BASE64` (base64 PFX) and `WINDOWS_CERTIFICATE_PASSWORD`
+secrets. Without a certificate the exe stays unsigned; a self-signed certificate
+does not remove the SmartScreen warning.
 
 ## Security check
 

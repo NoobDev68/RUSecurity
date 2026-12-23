@@ -356,7 +356,7 @@ class AssessmentLegend(QWidget):
         super().__init__(parent)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(6)
+        outer.setSpacing(2)
 
         top = QHBoxLayout()
         top.setSpacing(10)

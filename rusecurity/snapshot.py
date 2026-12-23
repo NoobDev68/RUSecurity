@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import hashlib
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
-from typing import Iterable, List, Set, Tuple
+from typing import Iterable, List, Optional, Set, Tuple
 
 NAME = 'rusecurity-last-findings.json'
 
@@ -15,9 +17,30 @@ def key(finding) -> str:
     return ' '.join(text.split())
 
 
-def available(reports_dir: Path) -> bool:
+def scope(options) -> str:
+    """Отпечаток набора разделов сканирования."""
+    if options is None:
+        return ''
+    data = asdict(options) if is_dataclass(options) else dict(vars(options))
+    raw = json.dumps(data, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+
+def load_scope(reports_dir: Path) -> str:
+    try:
+        data = json.loads((Path(reports_dir) / NAME).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return ''
+    return str(data.get('scope') or '') if isinstance(data, dict) else ''
+
+
+def available(reports_dir: Path, scope_hash: Optional[str] = None) -> bool:
     """Есть ли снимок прошлого сканирования."""
-    return (Path(reports_dir) / NAME).is_file()
+    if not (Path(reports_dir) / NAME).is_file():
+        return False
+    if scope_hash is None:
+        return True
+    return load_scope(reports_dir) == scope_hash
 
 
 def load(reports_dir: Path) -> Set[str]:
@@ -32,12 +55,15 @@ def load(reports_dir: Path) -> Set[str]:
     return {item for item in items if isinstance(item, str)}
 
 
-def save(reports_dir: Path, findings: Iterable) -> None:
+def save(reports_dir: Path, findings: Iterable, options=None) -> None:
     path = Path(reports_dir) / NAME
     items = sorted({key(finding) for finding in findings})
     try:
-        path.write_text(json.dumps({'items': items}, ensure_ascii=False,
-                                   indent=2), encoding='utf-8')
+        payload = {'items': items}
+        if options is not None:
+            payload['scope'] = scope(options)
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                        encoding='utf-8')
     except OSError:
         return
 

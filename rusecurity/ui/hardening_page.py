@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
 from typing import List, Optional
 
 from PySide6.QtCore import Qt
@@ -16,10 +15,10 @@ from PySide6.QtWidgets import (
 
 from .. import analyzer, config, i18n, names
 from ..core import hardening
-from ..fixer import schedule_reboot
+from ..fixer import new_backup_dir, schedule_reboot
 from . import theme
 from .pages import card, page_header
-from .preview import preview_fix
+from .preview import preview_fix_async
 from .widgets import GlowProgressBar
 from .workers import FixWorker, HardeningWorker
 
@@ -39,6 +38,7 @@ class HardeningPage(QWidget):
         self._log = log
         self._check_worker: Optional[HardeningWorker] = None
         self._fix_worker: Optional[FixWorker] = None
+        self._preview_worker = None
         self._issues: List[hardening.Issue] = []
         self._stale = False
         self._preview = True
@@ -265,7 +265,8 @@ class HardeningPage(QWidget):
     # --- проверка ---------------------------------------------------------
     def _running(self) -> bool:
         return bool((self._check_worker and self._check_worker.isRunning())
-                    or (self._fix_worker and self._fix_worker.isRunning()))
+                    or (self._fix_worker and self._fix_worker.isRunning())
+                    or (self._preview_worker and self._preview_worker.isRunning()))
 
     def start_check(self) -> None:
         if self._running():
@@ -333,9 +334,9 @@ class HardeningPage(QWidget):
 
             tooltip = i18n.tr(issue.title)
             if issue.note:
-                tooltip += f'\n{i18n.tr(issue.note)}'
+                tooltip += f'\n{i18n.hardening_text(issue.rule_id, "note", issue.note)}'
             if issue.risk:
-                tooltip += f'\n{i18n.tr(issue.risk)}'
+                tooltip += f'\n{i18n.hardening_text(issue.rule_id, "risk", issue.risk)}'
             if not issue.fixable:
                 tooltip += f'\n{i18n.tr("исправляется только вручную")}'
             severity = QTableWidgetItem(i18n.tr(issue.severity_label))
@@ -373,13 +374,16 @@ class HardeningPage(QWidget):
             'Сейчас: {current} · должно быть: {expected}',
             current=i18n.tr(issue.current), expected=i18n.tr(issue.expected)))
         self._d_reason.setText(i18n.tr(
-            'Почему исправлять: {reason}', reason=i18n.tr(issue.note)))
+            'Почему исправлять: {reason}',
+            reason=i18n.hardening_text(issue.rule_id, 'note', issue.note)))
         self._d_reason.setVisible(bool(issue.note))
         self._d_risk.setText(i18n.tr(
-            'Возможные минусы: {risk}', risk=i18n.tr(issue.risk)))
+            'Возможные минусы: {risk}',
+            risk=i18n.hardening_text(issue.rule_id, 'risk', issue.risk)))
         self._d_risk.setVisible(bool(issue.risk))
         self._d_how.setText(i18n.tr('Как исправить: {how}',
-                                      how=i18n.tr(issue.how_to)))
+                                      how=i18n.hardening_text(
+                                          issue.rule_id, 'how_to', issue.how_to)))
         self._d_how.setVisible(bool(issue.how_to))
         self._d_cmd_title.setVisible(bool(issue.command))
         self._d_cmd.setText(issue.command)
@@ -478,13 +482,15 @@ class HardeningPage(QWidget):
             note = i18n.tr(
                 'Часть изменений вступит в силу после перезагрузки — '
                 'программа предложит её.')
-        if not preview_fix(self, text, intro, note):
-            return
+        preview_fix_async(self, text, intro, note,
+                          lambda: self._start_fix_after_preview(text, selected))
 
+    def _start_fix_after_preview(self, text: str,
+                                 selected: List[hardening.Issue]) -> None:
         target = config.reports_dir(config.load()) / names.FIXLIST
         analyzer.save_fixlist(text, target)
         log_path = target.with_name(names.FIXLOG)
-        backup = target.parent / names.BACKUPS / datetime.now().strftime('%Y%m%d_%H%M%S')
+        backup = new_backup_dir(target.parent)
         self._start.setEnabled(False)
         self._mark_all.setEnabled(False)
         self._fix.setEnabled(False)

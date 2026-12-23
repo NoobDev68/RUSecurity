@@ -112,7 +112,10 @@ python -m pip install -r requirements-dev.txt
 python -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin `
   --runtime-tmpdir . --paths .runtime --name RUSecurity `
   --icon "$PWD\assets\RUSecurity.ico" --add-data "$PWD\assets;assets" `
+  --version-file "$PWD\packaging\version_info.txt" `
   --distpath dist --workpath build --specpath build RUSecurity.py
+$hash = (Get-FileHash dist\RUSecurity.exe -Algorithm SHA256).Hash.ToLower()
+"$hash *RUSecurity.exe" | Set-Content -Encoding ascii dist\SHA256SUMS.txt
 ```
 
 Путь к ассетам абсолютный: при `--specpath build` относительные пути
@@ -124,6 +127,20 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin `
 Если `--clean` падает с `PermissionError` на `build\...`, значит у каталога
 остался атрибут «только чтение»: выполните `attrib -R build /S /D` и повторите
 сборку.
+
+### Authenticode-подпись
+
+Если есть доверенный PFX-сертификат кодовой подписи, после сборки выполните:
+
+```powershell
+$env:RUSECURITY_PFX_PASSWORD = Read-Host -AsSecureString | ConvertFrom-SecureString -AsPlainText
+.\packaging\sign.ps1 -Exe dist\RUSecurity.exe -Pfx .\cert.pfx
+```
+
+Скрипт найдёт `signtool.exe`, подпишет exe с SHA-256 и обновит `dist\SHA256SUMS.txt`.
+В GitHub Actions та же подпись включается секретами `WINDOWS_CERTIFICATE_BASE64`
+(PFX в base64) и `WINDOWS_CERTIFICATE_PASSWORD`. Без сертификата exe остаётся
+неподписанным; самоподписанный сертификат не снимает предупреждение SmartScreen.
 
 ## Проверка безопасности
 

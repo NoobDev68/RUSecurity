@@ -260,6 +260,7 @@ def test_web_data_detection(tmp_path, monkeypatch):
     assert len(items) == 1
     assert 'Bad' in items[0].title
     assert items[0].fix_line.startswith('WebData: CHR|')
+    assert items[0].classification == deep.CLASS_REVIEW
 
 
 def test_web_data_handler(tmp_path, monkeypatch):

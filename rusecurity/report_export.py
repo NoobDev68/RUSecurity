@@ -122,14 +122,20 @@ def export_markdown(target: Path, text: str,
     return target
 
 
-def export_zip(target: Path, reports_dir: Path, summary_text: str) -> Path:
+def export_zip(target: Path, reports_dir: Path, summary_text: str,
+               include_reports: bool = True,
+               include_logs: bool = True) -> Path:
     """ZIP со сводкой, отчётами и журналами — одним файлом для поддержки."""
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     reports_dir = Path(reports_dir)
     sources = []
-    for name in (names.REPORT, names.ADDITION, names.JOURNAL,
-                 names.FIXLOG, names.FIXLIST, names.DEEP):
+    chosen = []
+    if include_reports:
+        chosen.extend((names.REPORT, names.ADDITION, names.DEEP))
+    if include_logs:
+        chosen.extend((names.JOURNAL, names.FIXLOG, names.FIXLIST))
+    for name in chosen:
         source = reports_dir / name
         if source.is_file():
             sources.append(source)

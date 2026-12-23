@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
@@ -139,7 +138,7 @@ def _gui(args: argparse.Namespace) -> int:
 
 
 def _apply(args: argparse.Namespace) -> int:
-    from .fixer import Fixer, parse_fixlist
+    from .fixer import Fixer, new_backup_dir, parse_fixlist
     from .fixer import elevate
 
     fixlist = Path(args.fixlist)
@@ -163,8 +162,8 @@ def _apply(args: argparse.Namespace) -> int:
         return 1
 
     log_path = Path(args.log) if args.log else fixlist.with_name(names.FIXLOG)
-    backup = Path(args.backup_dir) if args.backup_dir else (
-        fixlist.parent / names.BACKUPS / datetime.now().strftime('%Y%m%d_%H%M%S'))
+    backup = (Path(args.backup_dir) if args.backup_dir
+              else new_backup_dir(fixlist.parent))
     if log_path.resolve() == (backup / 'manifest.json').resolve():
         print('Ошибка: журнал исправления не может быть manifest.json — '
               'откат будет потерян.', file=sys.stderr)
@@ -251,7 +250,7 @@ def _restore(args: argparse.Namespace) -> int:
 
     backup = Path(args.backup)
     ids = [int(value) for value in (args.item or [])]
-    entries = quarantine.resolve_entries(backup, ids)
+    entries = quarantine.with_reg_sd(quarantine.resolve_entries(backup, ids))
     if not entries:
         print('В карантине нечего восстанавливать.', file=sys.stderr)
         return 0

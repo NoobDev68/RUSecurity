@@ -540,11 +540,17 @@ def _browser_shortcuts(ctx: ScanContext) -> List[DeepItem]:
     ])
     seen = set()
     found = 0
+    visited = 0
     for folder in folders:
         if not os.path.isdir(folder):
             continue
+        ctx.step(f'Тщательно: ярлыки браузеров — {os.path.basename(folder)}')
         for root, _dirs, files in os.walk(folder):
             for name in files:
+                visited += 1
+                if visited % 250 == 0:
+                    ctx.step(f'Тщательно: ярлыки браузеров '
+                             f'(просмотрено {visited})')
                 if found >= 1500:
                     break
                 if not name.lower().endswith('.lnk'):
@@ -752,10 +758,12 @@ def _system_process_path(name: str, path: str) -> bool:
                                root + '\\syswow64\\'))
 
 
-def _processes() -> List[DeepItem]:
+def _processes(ctx: Optional[ScanContext] = None) -> List[DeepItem]:
     result: List[DeepItem] = []
     current = os.getpid()
     for process in winapi.list_processes():
+        if ctx is not None:
+            ctx.check_cancel()
         if process.pid <= 4 or process.pid == current:
             continue
         path = winapi.process_image_path(process.pid)
@@ -791,7 +799,7 @@ def _processes() -> List[DeepItem]:
     return result
 
 
-def _recent_files() -> List[DeepItem]:
+def _recent_files(ctx: Optional[ScanContext] = None) -> List[DeepItem]:
     result: List[DeepItem] = []
     cutoff = time.time() - 7 * 24 * 60 * 60
     seen = set()
@@ -806,6 +814,8 @@ def _recent_files() -> List[DeepItem]:
         root = os.path.expandvars(root)
         if not root or not os.path.isdir(root):
             continue
+        if ctx is not None:
+            ctx.step(f'Тщательно: свежие файлы — {os.path.basename(root)}')
         for folder, dirs, files in os.walk(root):
             dirs[:] = [name for name in dirs
                        if name.lower() not in skip_dirs
@@ -816,6 +826,9 @@ def _recent_files() -> List[DeepItem]:
                 if examined >= 20000 or len(result) >= 50:
                     return result
                 examined += 1
+                if ctx is not None and examined % 250 == 0:
+                    ctx.step(f'Тщательно: свежие файлы ({examined}, '
+                             f'найдено {len(result)})')
                 if os.path.splitext(name)[1].lower() not in _RECENT_EXT:
                     continue
                 if name.casefold() == 'prefs.js':
@@ -888,6 +901,16 @@ def _clsid_dll(clsid: str) -> str:
     return ''
 
 
+def _clsid_registered(clsid: str) -> bool:
+    """Есть ли сам ключ CLSID в HKLM/HKCU (любое представление реестра)."""
+    for hive, base in ((winapi.HKLM, r'SOFTWARE\Classes\CLSID'),
+                       (winapi.HKCU, r'Software\Classes\CLSID')):
+        for view in (winapi.VIEW_64, winapi.VIEW_32):
+            if winapi.key_exists(hive, f'{base}\\{clsid}', view):
+                return True
+    return False
+
+
 def _shell_extension_item(display: str, clsid: str,
                           fix_line: str, kind: str) -> Optional[DeepItem]:
     if not clsid.startswith('{'):
@@ -947,7 +970,7 @@ def _shell_extensions() -> List[DeepItem]:
                 f'{display_base}: [{clsid}] {value}', clsid,
                 f'{display_base}: [{clsid}]', act.REG_VALUE)
             if item is not None:
-                item.recommended = False
+                item.recommended = not _clsid_registered(clsid)
                 result.append(item)
     for hive, base in _OVERLAY_PATHS:
         display_base = 'HKLM\\' + base
@@ -967,7 +990,7 @@ def _shell_extensions() -> List[DeepItem]:
                 f'{display_base}: [{name}]', str(name),
                 f'{display_base}: [{name}]', act.REG_VALUE)
             if item is not None:
-                item.recommended = False
+                item.recommended = not _clsid_registered(str(name))
                 result.append(item)
     return result
 
@@ -1105,6 +1128,7 @@ def _web_data() -> List[DeepItem]:
                     fix_line=(f'WebData: {prefix}|{database}|{engine_id}|'
                               f'{str(short_name).replace("|", "/")}'),
                     kind=act.WEB_DATA, recommended=False,
+                    classification=CLASS_REVIEW,
                     note='Пользовательский поисковый движок; браузер будет закрыт'))
         except sqlite3.Error:
             continue
@@ -1389,6 +1413,7 @@ def _task_metadata() -> List[DeepItem]:
 def _all_tasks(ctx: ScanContext) -> List[DeepItem]:
     result: List[DeepItem] = []
     for line in system.scheduled_tasks(ctx, include_microsoft=True):
+        ctx.check_cancel()
         item = _analyze_line(line)
         if item is not None:
             result.append(item)
@@ -1909,12 +1934,18 @@ def _wmi_subscriptions() -> List[DeepItem]:
     return result
 
 
+def _user_registry_bases(ctx: ScanContext, subkey: str):
+    users = ctx.users()
+    if users:
+        return [(winapi.HKU, f'{sid}\\{subkey}', f'HKU\\{sid}')
+                for sid in users]
+    return [(winapi.HKCU, subkey, 'HKCU')]
+
+
 def _environment(ctx: ScanContext) -> List[DeepItem]:
     """Переопределённые пользователем переменные окружения."""
     result: List[DeepItem] = []
-    bases = [(winapi.HKCU, 'Environment', 'HKCU')]
-    for sid in ctx.users():
-        bases.append((winapi.HKU, f'{sid}\\Environment', f'HKU\\{sid}'))
+    bases = _user_registry_bases(ctx, 'Environment')
     seen = set()
     for hive, key, display in bases:
         for name, value in winapi.read_values(hive, key).items():
@@ -1964,9 +1995,7 @@ _PS_URL = re.compile(r'(?i)(?:https?://|download)')
 def _logon_scripts(ctx: ScanContext) -> List[DeepItem]:
     """UserInitMprLogonScript: скрипт входа пользователя."""
     result: List[DeepItem] = []
-    bases = [(winapi.HKCU, 'Environment', 'HKCU')]
-    for sid in ctx.users():
-        bases.append((winapi.HKU, f'{sid}\\Environment', f'HKU\\{sid}'))
+    bases = _user_registry_bases(ctx, 'Environment')
     for hive, key, display in bases:
         raw = _value_string(winapi.read_value(hive, key,
                                               'UserInitMprLogonScript'))
@@ -1993,10 +2022,7 @@ def _logon_scripts(ctx: ScanContext) -> List[DeepItem]:
 def _screen_saver(ctx: ScanContext) -> List[DeepItem]:
     """Экранная заставка как точка автозапуска."""
     result: List[DeepItem] = []
-    bases = [(winapi.HKCU, r'Control Panel\Desktop', 'HKCU')]
-    for sid in ctx.users():
-        bases.append((winapi.HKU, f'{sid}\\Control Panel\\Desktop',
-                      f'HKU\\{sid}'))
+    bases = _user_registry_bases(ctx, r'Control Panel\Desktop')
     for hive, key, display in bases:
         raw = _value_string(winapi.read_value(hive, key, 'SCRNSAVE.EXE'))
         if not raw:
@@ -2593,7 +2619,8 @@ def _providers() -> List[DeepItem]:
     return result
 
 
-def _system32_files(root: Optional[Path] = None) -> List[DeepItem]:
+def _system32_files(root: Optional[Path] = None,
+                    ctx: Optional[ScanContext] = None) -> List[DeepItem]:
     """Свежие неподписанные исполняемые файлы в System32."""
     result: List[DeepItem] = []
     root = (Path(root) if root is not None else
@@ -2622,6 +2649,9 @@ def _system32_files(root: Optional[Path] = None) -> List[DeepItem]:
         if stat.st_mtime < cutoff:
             continue
         verified += 1
+        if ctx is not None and (verified == 1 or verified % 10 == 0):
+            ctx.step(f'Тщательно: файлы System32 '
+                     f'(проверено подписей: {verified})')
         if _signed(entry.path):
             continue
         result.append(DeepItem(
@@ -3271,10 +3301,10 @@ def collect(ctx: ScanContext) -> List[DeepItem]:
         ('Тщательно: ярлыки браузеров', _browser_shortcuts),
         ('Тщательно: SvcHost', lambda _ctx: _svchost_services()),
         ('Тщательно: корни дисков', lambda _ctx: _disk_roots()),
-        ('Тщательно: процессы', lambda _ctx: _processes()),
+        ('Тщательно: процессы', lambda _ctx: _processes(_ctx)),
         ('Тщательно: BITS', lambda _ctx: _bits_jobs()),
         ('Тщательно: расширения оболочки', lambda _ctx: _shell_extensions()),
-        ('Тщательно: свежие файлы', lambda _ctx: _recent_files()),
+        ('Тщательно: свежие файлы', lambda _ctx: _recent_files(_ctx)),
         ('Тщательно: пути служб', lambda _ctx: _unquoted_services()),
         ('Тщательно: поисковые движки', lambda _ctx: _web_data()),
         ('Тщательно: Native Messaging', lambda _ctx: _native_hosts()),
@@ -3300,7 +3330,7 @@ def collect(ctx: ScanContext) -> List[DeepItem]:
         ('Тщательно: автовход', lambda _ctx: _autologon()),
         ('Тщательно: профили PowerShell', _ps_profiles),
         ('Тщательно: BCD-флаги', lambda _ctx: _bcd_flags()),
-        ('Тщательно: файлы System32', lambda _ctx: _system32_files()),
+        ('Тщательно: файлы System32', lambda _ctx: _system32_files(ctx=_ctx)),
         ('Тщательно: ассоциации файлов', lambda _ctx: _associations()),
         ('Тщательно: остатки PUP', lambda _ctx: _pup_leftovers()),
         ('Тщательно: редкие точки закрепления',

@@ -154,6 +154,7 @@ def _restore_file(entry: QuarantineEntry) -> str:
     if not entry.stored.exists():
         return 'missing'
     target = Path(entry.original)
+    displaced = None
     if target.exists():
         # Не затираем то, что появилось после исправления: убираем в бэкап.
         displaced = _free_path(entry.backup / 'replaced' / entry.stored.name)
@@ -165,6 +166,8 @@ def _restore_file(entry: QuarantineEntry) -> str:
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(entry.stored), str(target))
+        if displaced is not None:
+            _register_displaced(entry, target, displaced)
         return 'done'
     except (OSError, shutil.Error) as exc:
         return f'failed: {exc}'
@@ -180,6 +183,40 @@ def _free_path(target: Path) -> Path:
         if not candidate.exists():
             return candidate
         index += 1
+
+
+def _register_displaced(entry: QuarantineEntry, original: Path,
+                        displaced: Path) -> None:
+    """Добавить вытесненный файл в манифест, чтобы его было видно в UI отката."""
+    try:
+        data = json.loads(entry.manifest.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return
+    items = data.get('items')
+    if not isinstance(items, list):
+        return
+    ids = []
+    for item in items:
+        try:
+            ids.append(int(item.get('id', 0)))
+        except (AttributeError, TypeError, ValueError):
+            continue
+    items.append({
+        'id': max(ids, default=0) + 1,
+        'kind': 'file',
+        'original': str(original),
+        'stored': str(displaced.relative_to(entry.backup)),
+    })
+    temp = entry.manifest.with_name(entry.manifest.name + '.tmp')
+    try:
+        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                        encoding='utf-8')
+        os.replace(temp, entry.manifest)
+    except OSError:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
 
 
 def _restore_edited_file(entry: QuarantineEntry) -> str:
@@ -278,6 +315,7 @@ def restore_entry(entry: QuarantineEntry) -> Tuple[QuarantineEntry, str]:
 
 
 def restore_many(entries: List[QuarantineEntry], log_path: Path) -> List[Tuple[QuarantineEntry, str]]:
+    entries = with_reg_sd(entries)
     results: List[Tuple[QuarantineEntry, str]] = []
     for entry in entries:
         try:
@@ -297,6 +335,23 @@ def restore_many(entries: List[QuarantineEntry], log_path: Path) -> List[Tuple[Q
     for manifest, ids in removed.items():
         _prune_manifest(manifest, ids)
     return results
+
+
+def with_reg_sd(entries: List[QuarantineEntry]) -> List[QuarantineEntry]:
+    """Вернуть DACL вместе с выбранной веткой реестра, иначе права останутся открытыми."""
+    result = list(entries)
+    seen = {(entry.manifest, entry.item_id) for entry in result}
+    for entry in list(entries):
+        if entry.kind != 'reg':
+            continue
+        for candidate in _entries_from_manifest(entry.manifest):
+            marker = (candidate.manifest, candidate.item_id)
+            if (candidate.kind == 'reg_sd'
+                    and candidate.original == entry.original
+                    and marker not in seen):
+                result.append(candidate)
+                seen.add(marker)
+    return result
 
 
 def _prune_manifest(manifest: Path, removed_ids: Set[int]) -> None:

@@ -149,6 +149,10 @@ def test_restore_keeps_both_displaced_files(tmp_path):
     assert len(names_on_disk) == 2
     assert sorted(path.read_text(encoding='utf-8')
                   for path in replaced.iterdir()) == ['new-a', 'new-b']
+    left = quarantine.load_entries(reports)
+    assert len(left) == 2
+    assert all(entry.kind == 'file' and entry.stored.parent.name == 'replaced'
+               for entry in left)
 
 
 def test_cli_restore_missing_returns_error(tmp_path, monkeypatch):
@@ -283,8 +287,9 @@ def test_edge_browser_process_is_closed(monkeypatch):
     monkeypatch.setattr(browsers.winapi, 'process_image_path',
                         lambda pid: r'C:\Program Files\Microsoft\Edge\Application\msedge.exe')
     terminated = []
-    monkeypatch.setattr(browsers.winapi, 'terminate_process',
-                        lambda pid: terminated.append(pid) or True)
+    monkeypatch.setattr(
+        browsers.winapi, 'terminate_process_checked',
+        lambda pid, image: terminated.append(pid) or '')
     monkeypatch.setattr(browsers.time, 'sleep', lambda _seconds: None)
     assert browsers.close('Edge') == ['msedge.exe']
     assert terminated == [1234]
@@ -558,3 +563,165 @@ def test_language_switch_keeps_scan_results(tmp_path, monkeypatch):
     finally:
         i18n.set_language('ru', save=False)
         window.deleteLater()
+
+
+def test_backup_directory_is_unique(tmp_path):
+    from datetime import datetime
+    from rusecurity.fixer import new_backup_dir
+
+    moment = datetime(2026, 12, 23, 15, 0, 0)
+    first = new_backup_dir(tmp_path, moment)
+    (first / 'marker.txt').write_text('keep', encoding='utf-8')
+    second = new_backup_dir(tmp_path, moment)
+    assert first != second
+    assert (first / 'marker.txt').read_text(encoding='utf-8') == 'keep'
+    assert second.name == first.name + '_1'
+
+
+def test_restore_includes_linked_registry_dacl(tmp_path):
+    backup = tmp_path / 'Backups' / 'run'
+    backup.mkdir(parents=True)
+    (backup / 'manifest.json').write_text(json.dumps({
+        'items': [
+            {'id': 1, 'kind': 'reg', 'original': r'HKCU\Software\X',
+             'stored': 'reg/x.reg'},
+            {'id': 2, 'kind': 'reg_sd', 'original': r'HKCU\Software\X',
+             'stored': 'reg_sd/x.sddl'},
+            {'id': 3, 'kind': 'reg', 'original': r'HKCU\Software\Y',
+             'stored': 'reg/y.reg'},
+        ],
+    }), encoding='utf-8')
+    entries = quarantine.load_entries(tmp_path)
+    selected = [entry for entry in entries if entry.kind == 'reg'
+                and entry.original.endswith(r'\X')]
+    expanded = quarantine.with_reg_sd(selected)
+    assert {entry.kind for entry in expanded} == {'reg', 'reg_sd'}
+    assert len(expanded) == 2
+
+
+def test_export_zip_can_exclude_raw_data(tmp_path):
+    reports = tmp_path / 'Reports'
+    reports.mkdir()
+    for name in (names.REPORT, names.ADDITION, names.JOURNAL, names.FIXLOG):
+        (reports / name).write_text('sensitive', encoding='utf-8')
+    target = report_export.export_zip(
+        tmp_path / 'support.zip', reports, 'summary',
+        include_reports=False, include_logs=False)
+    import zipfile
+    with zipfile.ZipFile(target) as archive:
+        assert archive.namelist() == ['summary.md']
+
+
+def test_snapshot_scope_requires_same_options(tmp_path):
+    from rusecurity import snapshot
+    from rusecurity.core.scanner import ScanOptions
+
+    finding = analyzer.Finding('Реестр', 'x', actions.REG_KEY, 'ключи реестра')
+    deep = ScanOptions(deep=True)
+    shallow = ScanOptions(deep=False)
+    assert snapshot.available(tmp_path) is False
+    snapshot.save(tmp_path, [finding], deep)
+    assert snapshot.available(tmp_path, snapshot.scope(deep)) is True
+    assert snapshot.available(tmp_path, snapshot.scope(shallow)) is False
+
+
+def test_review_flag_wins_over_path_substrings():
+    app = _qt_app()  # noqa: F841
+    from rusecurity.ui.pages import _finding_assessment
+
+    finding = analyzer.Finding(
+        'Свежие файлы', r'C:\Users\u\AppData\Local\Temp\acl\probe.ps1',
+        actions.FILE, 'файлы', classification=analyzer.CLASS_SECURITY,
+        review=True)
+    assert _finding_assessment(finding)[0] == 'Требует проверки'
+
+
+def test_orphan_approved_recommended_only_without_clsid(tmp_path, monkeypatch):
+    def read_values(hive, path, view=None):
+        if path.endswith('Shell Extensions\\Approved'):
+            return {'{11111111-1111-1111-1111-111111111111}': 'Legacy extension'}
+        return {}
+
+    monkeypatch.setattr(deep.winapi, 'read_values', read_values)
+    monkeypatch.setattr(deep.winapi, 'enum_keys',
+                        lambda *args, **kwargs: [])
+    monkeypatch.setattr(deep, '_clsid_dll', lambda clsid: '')
+    monkeypatch.setattr(deep.winapi, 'key_exists',
+                        lambda *args, **kwargs: False)
+    items = deep._shell_extensions()
+    assert items and items[0].recommended is True
+    monkeypatch.setattr(deep.winapi, 'key_exists',
+                        lambda *args, **kwargs: True)
+    items = deep._shell_extensions()
+    assert items
+    assert all(not item.recommended for item in items)
+
+
+def test_scan_options_are_remembered(tmp_path, monkeypatch):
+    app = _qt_app()  # noqa: F841
+    from rusecurity import config
+    from rusecurity.core.scanner import ScanOptions
+    from rusecurity.ui.pages import ScanPage
+
+    monkeypatch.setattr(config, 'CONFIG_PATH', tmp_path / 'rusecurity.json')
+    page = ScanPage(lambda _message: None)
+    page._remember_options(ScanOptions(processes=False, deep=True))
+    restored = ScanPage(lambda _message: None)
+    assert restored._option_boxes['processes'].isChecked() is False
+    assert restored._deep.isChecked() is True
+
+
+def test_hardening_english_explanations_exist():
+    from rusecurity import i18n
+    from rusecurity.core import hardening
+
+    previous = i18n.current()
+    try:
+        i18n.set_language('en', save=False)
+        for rule in hardening.RULES:
+            assert i18n.hardening_text(rule.id, 'note', rule.note) != rule.note
+            assert i18n.hardening_text(rule.id, 'risk', rule.risk) != rule.risk
+    finally:
+        i18n.set_language(previous, save=False)
+
+
+def test_browser_profile_roots_skip_system_profiles(tmp_path, monkeypatch):
+    profile = tmp_path / 'Users' / 'Tester'
+    local = profile / 'AppData' / 'Local'
+    local.mkdir(parents=True)
+    monkeypatch.setenv('LOCALAPPDATA', str(local))
+    monkeypatch.setattr(
+        browsers.winapi, 'enum_keys',
+        lambda hive, path: ['S-1-5-18', 'S-1-5-21-1-2-3-1001'])
+    monkeypatch.setattr(
+        browsers.winapi, 'read_value',
+        lambda hive, path, name, view=None: (
+            r'C:\Windows\system32\config\systemprofile'
+            if path.endswith('S-1-5-18') else str(profile)))
+    assert browsers._profile_roots('LOCALAPPDATA', r'AppData\Local') == [local]
+
+
+def test_english_progress_and_journal_messages():
+    from rusecurity import i18n, deep
+
+    previous = i18n.current()
+    try:
+        i18n.set_language('en', save=False)
+        for _label, _check, _users in deep.QUICK_CHECKS:
+            assert i18n.log_text(_label) != _label
+        assert i18n.log_text('Тщательно: COM') == 'Deep: COM'
+        assert i18n.log_text('Тщательно: свежие файлы (250, найдено 3)') == \
+            'Deep: recent files (250, found 3)'
+        assert i18n.log_text('Тщательно: файлы System32 (проверено подписей: 10)') == \
+            'Deep: System32 files (signatures checked: 10)'
+        assert i18n.log_text(
+            'Сканирование завершено за 4,2 с: записей — 100 '
+            'в основном отчёте, 50 в дополнительном') == \
+            'Scan completed in 4,2 s: main report entries — 100; additional — 50'
+        assert i18n.log_text(
+            'С прошлого скана: новых — 2, устранено — 1') == \
+            'Since the previous scan: new — 2, resolved — 1'
+        assert i18n.log_text(
+            '  • Расширения оболочки: 8') == '  • Shell extensions: 8'
+    finally:
+        i18n.set_language(previous, save=False)

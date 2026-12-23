@@ -12,7 +12,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 from PySide6.QtCore import Qt, QProcess, QUrl
 from PySide6.QtGui import QDesktopServices, QTextCursor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
     QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu,
     QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
     QSizePolicy, QSpacerItem, QStackedWidget, QTableWidget, QTableWidgetItem,
@@ -23,11 +23,13 @@ from .. import (analyzer, config, exclusions, i18n, names, report_export,
                 snapshot)
 from ..core.scanner import ADDITION_OPTIONS, REPORT_OPTIONS, ScanOptions
 from ..fixer import actions as act
-from ..fixer import parse_fixlist, restore as backup_restore, schedule_reboot
+from ..fixer import (new_backup_dir, parse_fixlist, restore as backup_restore,
+                     schedule_reboot)
 from ..fixer.actions import BROWSER, KIND_LABELS
 from ..journal import Journal
 from .exclusions_dialog import ExclusionsDialog
-from .preview import preview_fix
+from .export_dialog import SupportArchiveDialog
+from .preview import preview_fix_async
 from .widgets import AssessmentDelegate, AssessmentLegend, GlowProgressBar
 from .workers import FixWorker, RestoreWorker, ScanBundle, ScanWorker
 
@@ -49,6 +51,8 @@ def _finding_assessment(finding: analyzer.Finding) -> Tuple[str, str]:
         analyzer.CLASS_JUNK: 'Мусор',
         analyzer.CLASS_SYSTEM: 'Системная проблема',
     }
+    if finding.review:
+        return 'Требует проверки', 'эвристический или ручной анализ'
     if finding.classification in labels and not finding.review:
         basis = {
             analyzer.CLASS_THREAT: 'обнаружен признак вредоносной активности',
@@ -94,8 +98,8 @@ def page_header(title: str, subtitle: str) -> QWidget:
     holder = QWidget()
     holder.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
     layout = QVBoxLayout(holder)
-    layout.setContentsMargins(0, 0, 0, 4)
-    layout.setSpacing(4)
+    layout.setContentsMargins(0, 0, 0, 2)
+    layout.setSpacing(2)
     title_label = QLabel(title)
     title_label.setObjectName('PageTitle')
     title_label.setWordWrap(True)
@@ -122,6 +126,7 @@ class ScanPage(QWidget):
         self._log = log
         self._scan_worker: Optional[ScanWorker] = None
         self._fix_worker: Optional[FixWorker] = None
+        self._preview_worker = None
         self._findings: List[analyzer.Finding] = []
         self._all_findings: List[analyzer.Finding] = []
         self._hidden_findings: List[analyzer.Finding] = []
@@ -143,6 +148,7 @@ class ScanPage(QWidget):
         self._stack.addWidget(self._build_results())
         layout.addWidget(self._stack)
         self._refresh_privileges()
+        self._restore_option_preferences()
 
     # --- экран настроек ---------------------------------------------------
     def _build_form(self) -> QWidget:
@@ -386,8 +392,8 @@ class ScanPage(QWidget):
     def _build_results(self) -> QWidget:
         view = QWidget()
         layout = QVBoxLayout(view)
-        layout.setContentsMargins(34, 26, 34, 20)
-        layout.setSpacing(12)
+        layout.setContentsMargins(24, 12, 24, 10)
+        layout.setSpacing(6)
 
         header = QHBoxLayout()
         header.addWidget(page_header(
@@ -650,6 +656,7 @@ class ScanPage(QWidget):
             QMessageBox.information(self, i18n.tr('Ничего не выбрано'),
                                     i18n.tr('Отметьте хотя бы один раздел сканирования.'))
             return
+        self._remember_options(options)
         output = config.reports_dir(config.load())
         self._inplace_scan = in_place
         if in_place:
@@ -677,6 +684,26 @@ class ScanPage(QWidget):
         self._scan_worker.cancelled.connect(self._on_scan_cancelled)
         self._scan_worker.failed.connect(self._on_scan_failed)
         self._scan_worker.start()
+
+    def _remember_options(self, options: ScanOptions) -> None:
+        settings = config.load()
+        for name in self._option_boxes:
+            settings[f'scan_{name}'] = '1' if getattr(options, name) else '0'
+        settings['scan_deep'] = '1' if options.deep else '0'
+        try:
+            config.save(settings)
+        except OSError:
+            pass
+
+    def _restore_option_preferences(self) -> None:
+        settings = config.load()
+        for name, box in self._option_boxes.items():
+            value = settings.get(f'scan_{name}')
+            if value in ('0', '1'):
+                box.setChecked(value == '1')
+        value = settings.get('scan_deep')
+        if value in ('0', '1'):
+            self._deep.setChecked(value == '1')
 
     def stop_scan(self) -> None:
         if self._scan_worker and self._scan_worker.isRunning():
@@ -707,7 +734,8 @@ class ScanPage(QWidget):
 
     def _running(self) -> bool:
         return bool((self._scan_worker and self._scan_worker.isRunning())
-                    or (self._fix_worker and self._fix_worker.isRunning()))
+                    or (self._fix_worker and self._fix_worker.isRunning())
+                    or (self._preview_worker and self._preview_worker.isRunning()))
 
     def scan_running(self) -> bool:
         return bool(self._scan_worker and self._scan_worker.isRunning())
@@ -721,7 +749,7 @@ class ScanPage(QWidget):
         return worker.wait(timeout_ms)
 
     def _on_progress(self, message: str) -> None:
-        text = i18n.tr(message)
+        text = i18n.log_text(message)
         self._status.setText(text)
         if self._inplace_scan:
             self._result_status.setText(text)
@@ -754,9 +782,10 @@ class ScanPage(QWidget):
         self._recommended = dict(bundle.analysis.directives)
         self._stale = False
         reports = config.reports_dir(config.load())
-        had_previous = snapshot.available(reports)
-        previous = snapshot.load(reports)
-        snapshot.save(reports, self._all_findings)
+        options_hash = snapshot.scope(bundle.options)
+        had_previous = snapshot.available(reports, options_hash)
+        previous = snapshot.load(reports) if had_previous else set()
+        snapshot.save(reports, self._all_findings, bundle.options)
         if had_previous:
             new_items, vanished = snapshot.diff(previous, self._all_findings)
         else:
@@ -972,6 +1001,7 @@ class ScanPage(QWidget):
         category = self._category.currentData()
         only_new = self._only_new.isChecked()
         shown = 0
+        hidden_checked = 0
         for row, finding in enumerate(self._rows):
             haystack = ' '.join((
                 finding.text, finding.category, i18n.tr(finding.category),
@@ -986,12 +1016,22 @@ class ScanPage(QWidget):
             self._table.setRowHidden(row, not visible)
             if visible:
                 shown += 1
+            elif not finding.manual:
+                item = self._table.item(row, 0)
+                if item is not None and item.checkState() == Qt.CheckState.Checked:
+                    hidden_checked += 1
         self._no_matches.setVisible(bool(self._rows) and shown == 0)
         if query or category is not None or only_new:
-            self._filter_info.setText(i18n.tr(
-                'Показано: {shown} из {total}', shown=shown, total=len(self._rows)))
+            text = i18n.tr(
+                'Показано: {shown} из {total}', shown=shown,
+                total=len(self._rows))
         else:
-            self._filter_info.setText('')
+            text = ''
+        if hidden_checked:
+            extra = i18n.tr('скрыто отмечено: {count}',
+                            count=hidden_checked)
+            text = f'{text} · {extra}' if text else extra
+        self._filter_info.setText(text)
         self._update_fix_state()
 
     def _selected(self) -> List[analyzer.Finding]:
@@ -1254,6 +1294,9 @@ class ScanPage(QWidget):
     def export_archive(self) -> None:
         if self._last_bundle is None:
             return
+        dialog = SupportArchiveDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
         filename, _filter = QFileDialog.getSaveFileName(
             self, i18n.tr('Сохранить архив для поддержки'),
             self._export_path('support', '.zip'), 'ZIP (*.zip)')
@@ -1262,7 +1305,9 @@ class ScanPage(QWidget):
         try:
             target = report_export.export_zip(
                 Path(filename), config.reports_dir(config.load()),
-                self._summary_text())
+                self._summary_text(),
+                include_reports=dialog.include_reports(),
+                include_logs=dialog.include_logs())
         except (OSError, ValueError) as exc:
             QMessageBox.critical(self, i18n.tr('Не удалось сохранить архив'),
                                  str(exc))
@@ -1320,13 +1365,14 @@ class ScanPage(QWidget):
             note += ('\n\n' if note else '') + i18n.tr(
                 'Настройки браузера правятся в файлах профиля, поэтому браузер '
                 'будет закрыт; вкладки восстановятся при следующем запуске.')
-        if not preview_fix(self, text, intro, note):
-            return
+        preview_fix_async(self, text, intro, note,
+                          lambda: self._start_fix_after_preview(text, selected))
 
+    def _start_fix_after_preview(self, text: str, selected: List[analyzer.Finding]) -> None:
         target = config.reports_dir(config.load()) / names.FIXLIST
         analyzer.save_fixlist(text, target)
         log_path = target.with_name(names.FIXLOG)
-        backup = target.parent / names.BACKUPS / datetime.now().strftime('%Y%m%d_%H%M%S')
+        backup = new_backup_dir(target.parent)
         self._fix.setEnabled(False)
         self._start.setEnabled(False)
         self._recommend.setEnabled(False)
@@ -1650,7 +1696,7 @@ class RestorePage(QWidget):
             item = self._entries_table.item(row, 0)
             if item is not None and item.checkState() == Qt.CheckState.Checked:
                 result.append(entry)
-        return result
+        return backup_restore.with_reg_sd(result)
 
     def open_selected_folder(self) -> None:
         run = self._selected_run()
@@ -1768,7 +1814,7 @@ class LogPage(QWidget):
         self._view.moveCursor(QTextCursor.MoveOperation.End)
 
     def append(self, message: str) -> None:
-        self._view.appendPlainText(self._journal.append(message))
+        self._view.appendPlainText(self._journal.append(i18n.log_text(message)))
         self._view.moveCursor(QTextCursor.MoveOperation.End)
         self._view.ensureCursorVisible()
 

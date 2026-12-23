@@ -118,6 +118,25 @@ class HardeningWorker(QThread):
         self.finished_ok.emit(issues)
 
 
+class PreviewWorker(QThread):
+    """Dry-run в фоне, чтобы большой fixlist не замораживал окно."""
+    finished_ok = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, text: str) -> None:
+        super().__init__()
+        self.text = text
+
+    def run(self) -> None:
+        from ..fixer import Fixer
+        try:
+            report = Fixer(Path('.'), Path('.'), dry_run=True).run(self.text)
+        except Exception as exc:  # noqa: BLE001 - показываем текст ошибки
+            self.failed.emit(str(exc))
+            return
+        self.finished_ok.emit(report)
+
+
 class FixWorker(QThread):
     """Выполнение выбранных исправлений; при необходимости — через UAC."""
 

@@ -39,7 +39,15 @@ def load() -> Dict[str, str]:
 
 
 def save(config: Dict[str, str]) -> None:
-    CONFIG_PATH.write_text(json.dumps(config, ensure_ascii=False, indent=2),
+    data = dict(config)
+    saved_reports = data.get('reports_dir')
+    if saved_reports:
+        try:
+            if Path(saved_reports).resolve() == REPORTS_DIR.resolve():
+                data.pop('reports_dir', None)
+        except OSError:
+            pass
+    CONFIG_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2),
                            encoding='utf-8')
 
 

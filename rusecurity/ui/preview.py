@@ -103,6 +103,54 @@ class FixPreviewDialog(QDialog):
             layout.addWidget(empty)
 
 
+def preview_fix_async(parent, text: str, intro: str, note: str,
+                      callback) -> None:
+    """Запустить dry-run в PreviewWorker, затем показать план и вызвать callback."""
+    from PySide6.QtWidgets import QProgressDialog
+    from .workers import PreviewWorker
+
+    progress = QProgressDialog(i18n.tr('Строится план исправления…'), '',
+                               0, 0, parent)
+    progress.setWindowTitle(i18n.tr('Предпросмотр исправления'))
+    progress.setWindowModality(Qt.WindowModality.WindowModal)
+    progress.setCancelButton(None)
+    progress.setMinimumDuration(0)
+    progress.setAutoClose(False)
+    progress.setAutoReset(False)
+    progress.show()
+    worker = PreviewWorker(text)
+    parent._preview_worker = worker
+
+    def cleanup() -> None:
+        worker.wait()
+        progress.close()
+        progress.deleteLater()
+        if getattr(parent, '_preview_worker', None) is worker:
+            parent._preview_worker = None
+        worker.deleteLater()
+
+    def on_ok(report) -> None:
+        cleanup()
+        if not report.outcomes:
+            QMessageBox.information(
+                parent, i18n.tr('Предпросмотр исправления'),
+                i18n.tr('В плане нет изменений — исправлять нечего.'))
+            return
+        if FixPreviewDialog(report, parent, intro=intro,
+                            note=note).exec() == QDialog.DialogCode.Accepted:
+            callback()
+
+    def on_failed(message: str) -> None:
+        cleanup()
+        QMessageBox.warning(
+            parent, i18n.tr('Предпросмотр не удался'),
+            i18n.tr('{message}\n\nИсправление не запущено.', message=message))
+
+    worker.finished_ok.connect(on_ok)
+    worker.failed.connect(on_failed)
+    worker.start()
+
+
 def preview_fix(parent, text: str, intro: str, note: str = '') -> bool:
     """Прогнать dry-run и показать план. True — пользователь подтвердил."""
     try:

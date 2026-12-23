@@ -7,10 +7,12 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Dict
 
 from . import config
+from .hardening_en import TRANSLATIONS as _HARDENING_EN
 
 LANGUAGES = {'ru': 'Русский', 'en': 'English'}
 
@@ -738,7 +740,125 @@ _TRANSLATIONS: Dict[str, str] = {
     'Экранная заставка': 'Screen saver',
     'кэш и куки браузеров': 'browser cache and cookies',
     'службы и драйверы': 'services and drivers',
+    'скрыто отмечено: {count}': 'checked while hidden: {count}',
+    'Строится план исправления…': 'Building the fix plan…',
+    'Архив для поддержки': 'Support archive',
+    'Что попадёт в архив?': 'What will be in the archive?',
+    'Сырые отчёты и журналы содержат имя пользователя, имя компьютера, '
+    'пути, список установленных программ и другие данные системы. '
+    'Передавайте архив только доверенным лицам.':
+        'Raw reports and logs contain your user name, computer name, paths, '
+        'installed programs and other system data. Share the archive only '
+        'with people you trust.',
+    'Сырые отчёты: основной, дополнительный и deep-находки':
+        'Raw reports: main, additional and deep findings',
+    'Журналы: журнал приложения, исправлений и fixlist':
+        'Logs: application log, fix logs and fixlist',
+    'Сводка проверки включается всегда. Манифест последнего бэкапа '
+    'содержит только пути и типы объектов, без содержимого карантина.':
+        'The scan summary is always included. The latest backup manifest '
+        'contains only paths and object types, not quarantined contents.',
+    'Сохранить архив': 'Save archive',
+    'Сканирование начато': 'Scan started',
+    'Сканирование отменено пользователем': 'Scan cancelled by the user',
+    'Сканирование останавливается по запросу пользователя':
+        'Stopping the scan at the user’s request',
+    'Список исключений очищен': 'Exclusions cleared',
+    'Перезагрузка отложена — пользователь перезагрузит компьютер вручную':
+        'Reboot postponed — the user will restart the computer manually',
+    'Перезагрузка запланирована через 30 секунд':
+        'Reboot scheduled in 30 seconds',
+    'Не удалось запланировать перезагрузку': 'Failed to schedule a reboot',
+    'Журнал исправления не найден.': 'Fix log not found.',
+    'Проверка безопасности начата': 'Security check started',
+    'Перезагрузка отложена': 'Reboot postponed',
+    'Очистка карантина': 'Clearing quarantine',
 }
+
+# Динамические пояснения исключений Defender.
+_TRANSLATIONS.update({
+    'исключения нет': 'not present',
+    'Исключение указывает на временную папку — типичный приём вредоносных программ.':
+        'The exclusion points to a temporary folder — a typical malware technique.',
+    'Проверьте, что исключение добавлено осознанно.':
+        'Verify that this exclusion was added deliberately.',
+    'Если исключение добавлено для доверенной программы, антивирус снова '
+    'начнёт проверять её файлы и может удалить их как угрозу; при '
+    'необходимости исключение можно добавить заново.':
+        'If the exclusion was added for a trusted program, Defender will scan its files '
+        'again and may remove them as a threat; the exclusion can be added back if needed.',
+    'Антивирус снова начнёт проверять содержимое папки: возможны ложные '
+    'срабатывания на доверенных файлах.':
+        'Defender will scan the folder contents again; false positives on trusted files are possible.',
+    'Безопасность Windows → Защита от вирусов и угроз → Управление '
+    'параметрами → Исключения → удалить запись.':
+        'Windows Security → Virus & threat protection → Manage settings → Exclusions → remove the entry.',
+})
+
+# Подписи прогресса быстрых и тщательных проверок.
+_TRANSLATIONS.update({
+    'Быстро: .NET startup hooks': 'Quick: .NET startup hooks',
+    'Быстро: App Paths': 'Quick: App Paths',
+    'Быстро: AutoRun командной строки': 'Quick: Command Processor AutoRun',
+    'Быстро: KnownDLLs': 'Quick: KnownDLLs',
+    'Быстро: PUP-программы': 'Quick: PUP programs',
+    'Быстро: RunEx': 'Quick: RunEx',
+    'Быстро: URL-протоколы': 'Quick: URL protocols',
+    'Быстро: Winsock': 'Quick: Winsock',
+    'Быстро: безопасный режим': 'Quick: Safe Mode',
+    'Быстро: битые записи программ': 'Quick: broken program entries',
+    'Быстро: кодеки': 'Quick: codecs',
+    'Быстро: ограничения системы': 'Quick: system restrictions',
+    'Быстро: помощники netsh': 'Quick: netsh helpers',
+    'Быстро: провайдеры': 'Quick: providers',
+    'Быстро: провайдеры AMSI': 'Quick: AMSI providers',
+    'Быстро: пустые записи программ': 'Quick: empty program entries',
+    'Быстро: скрытые учётные записи': 'Quick: hidden accounts',
+    'Быстро: службы защиты': 'Quick: security services',
+    'Быстро: состояние Defender': 'Quick: Defender status',
+    'Быстро: средства доступности': 'Quick: accessibility tools',
+    'Быстро: устаревшее ПО': 'Quick: outdated software',
+    'Быстро: уязвимые драйверы': 'Quick: vulnerable drivers',
+    'Тщательно: BCD-флаги': 'Deep: BCD flags',
+    'Тщательно: BITS': 'Deep: BITS',
+    'Тщательно: COM': 'Deep: COM',
+    'Тщательно: Defender': 'Deep: Defender',
+    'Тщательно: LSA': 'Deep: LSA',
+    'Тщательно: Native Messaging': 'Deep: Native Messaging',
+    'Тщательно: SvcHost': 'Deep: SvcHost',
+    'Тщательно: WMI-подписки': 'Deep: WMI subscriptions',
+    'Тщательно: автовход': 'Deep: autologon',
+    'Тщательно: ассоциации файлов': 'Deep: file associations',
+    'Тщательно: все задачи': 'Deep: all tasks',
+    'Тщательно: двоичные файлы служб': 'Deep: service binaries',
+    'Тщательно: корни дисков': 'Deep: drive roots',
+    'Тщательно: ловушки автозапуска': 'Deep: autorun traps',
+    'Тщательно: логон-скрипты': 'Deep: logon scripts',
+    'Тщательно: маршруты': 'Deep: routes',
+    'Тщательно: метаданные задач': 'Deep: task metadata',
+    'Тщательно: модули процессов': 'Deep: process modules',
+    'Тщательно: остатки PUP': 'Deep: PUP leftovers',
+    'Тщательно: отложенные операции': 'Deep: pending operations',
+    'Тщательно: переменные окружения': 'Deep: environment variables',
+    'Тщательно: поисковые движки': 'Deep: search engines',
+    'Тщательно: политики Firefox': 'Deep: Firefox policies',
+    'Тщательно: политики браузеров': 'Deep: browser policies',
+    'Тщательно: порты': 'Deep: listening ports',
+    'Тщательно: права расширений': 'Deep: extension permissions',
+    'Тщательно: правила брандмауэра': 'Deep: firewall rules',
+    'Тщательно: профили PowerShell': 'Deep: PowerShell profiles',
+    'Тщательно: процессы': 'Deep: processes',
+    'Тщательно: пути служб': 'Deep: service paths',
+    'Тщательно: расширения оболочки': 'Deep: shell extensions',
+    'Тщательно: редкие точки закрепления': 'Deep: rare persistence points',
+    'Тщательно: свежие файлы': 'Deep: recent files',
+    'Тщательно: сетевые соединения': 'Deep: network connections',
+    'Тщательно: сеть': 'Deep: network settings',
+    'Тщательно: устаревшая автозагрузка': 'Deep: legacy autorun',
+    'Тщательно: файлы System32': 'Deep: System32 files',
+    'Тщательно: экранная заставка': 'Deep: screen saver',
+    'Тщательно: ярлыки браузеров': 'Deep: browser shortcuts',
+})
 
 
 def current() -> str:
@@ -779,6 +899,120 @@ def tr(text: str, **kwargs) -> str:
     """Перевести строку; без перевода вернуть исходную."""
     result = text if _current == 'ru' else _TRANSLATIONS.get(text, text)
     return result.format(**kwargs) if kwargs else result
+
+
+def hardening_text(rule_id: str, field: str, text: str) -> str:
+    """Английское пояснение проверки по её стабильному rule_id."""
+    if _current != 'en':
+        return text
+    return _HARDENING_EN.get(rule_id, {}).get(field, _TRANSLATIONS.get(text, text))
+
+
+def log_text(message: str) -> str:
+    """Перевод динамических сообщений журнала и прогресса для EN-режима."""
+    if _current != 'en':
+        return message
+    exact = _TRANSLATIONS.get(message)
+    if exact is not None:
+        return exact
+    if message.startswith('Разделы: '):
+        parts = message[len('Разделы: '):].split(', ')
+        return 'Sections: ' + ', '.join(
+            _TRANSLATIONS.get(part, part) for part in parts)
+    patterns = (
+        (r'^Тщательно: свежие файлы — (.+)$', 'Deep: recent files — {}'),
+        (r'^Тщательно: свежие файлы \((\d+), найдено (\d+)\)$',
+         'Deep: recent files ({}, found {})'),
+        (r'^Тщательно: файлы System32 \(проверено подписей: (\d+)\)$',
+         'Deep: System32 files (signatures checked: {})'),
+        (r'^Тщательно: ярлыки браузеров — (.+)$',
+         'Deep: browser shortcuts — {}'),
+        (r'^Тщательно: ярлыки браузеров \(просмотрено (\d+)\)$',
+         'Deep: browser shortcuts ({} inspected)'),
+        (r'^  • (.+): (\d+)$', '  • {}: {}'),
+    )
+    for pattern, template in patterns:
+        match = re.match(pattern, message)
+        if match:
+            groups = list(match.groups())
+            if pattern.startswith('^  • '):
+                groups[0] = _TRANSLATIONS.get(groups[0], groups[0])
+            return template.format(*groups)
+    dynamic = (
+        (r'^Сканирование завершено за (.+) с: записей — (\d+) '
+         r'в основном отчёте(?:, (\d+) в дополнительном)?$',
+         lambda g: 'Scan completed in {} s: main report entries — {}{}'.format(
+             g[0], g[1], ('; additional — ' + g[2]) if g[2] else '')),
+        (r'^С прошлого скана: новых — (\d+), устранено — (\d+)$',
+         lambda g: f'Since the previous scan: new — {g[0]}, resolved — {g[1]}'),
+        (r'^Анализ: найдено элементов — (\d+)$',
+         lambda g: f'Analysis: findings — {g[0]}'),
+        (r'^Скрыто исключениями: (\d+)$',
+         lambda g: f'Hidden by exclusions: {g[0]}'),
+        (r'^Ошибка сканирования: (.*)$',
+         lambda g: f'Scan error: {g[0]}'),
+        (r'^«Рекомендовано»: отмечено рекомендуемых (\d+) из (\d+); '
+         r'директивы — (.*)$',
+         lambda g: f'Recommended: marked {g[0]} of {g[1]}; directives — {g[2]}'),
+        (r'^Исключено элементов: (\d+)$',
+         lambda g: f'Excluded items: {g[0]}'),
+        (r'^Исключён элемент: (.*)$',
+         lambda g: f'Excluded item: {g[0]}'),
+        (r'^Добавлено в исключения: (\d+)$',
+         lambda g: f'Added to exclusions: {g[0]}'),
+        (r'^Возвращено из исключений: (\d+)$',
+         lambda g: f'Restored from exclusions: {g[0]}'),
+        (r'^Сводка сохранена: (.*)$',
+         lambda g: f'Summary saved: {g[0]}'),
+        (r'^Архив для поддержки сохранён: (.*)$',
+         lambda g: f'Support archive saved: {g[0]}'),
+        (r'^Исправление начато: элементов — (\d+); директивы — (.*)$',
+         lambda g: f'Fix started: items — {g[0]}; directives — {g[1]}'),
+        (r'^Резервные копии: (.*)$',
+         lambda g: f'Backups: {g[0]}'),
+        (r'^Исправление не выполнено: (.*)$',
+         lambda g: f'Fix failed: {g[0]}'),
+        (r'^Откат исправления от (.*): объектов — (\d+)$',
+         lambda g: f'Rollback of fix from {g[0]}: {g[1]} objects'),
+        (r'^Откат исправления от (.*) завершён с ошибками$',
+         lambda g: f'Rollback of fix from {g[0]} completed with errors'),
+        (r'^Откат исправления от (.*) выполнен: объектов — (\d+)$',
+         lambda g: f'Rollback of fix from {g[0]} completed: {g[1]} objects'),
+        (r'^Откат не выполнен: (.*)$',
+         lambda g: f'Rollback failed: {g[0]}'),
+        (r'^Проверка безопасности: отклонений — (\d+) '
+         r'\(высокая (\d+), средняя (\d+), низкая (\d+)\)$',
+         lambda g: f'Security check: {g[0]} issues '
+                   f'(high {g[1]}, medium {g[2]}, low {g[3]})'),
+        (r'^Проверка безопасности не выполнена: (.*)$',
+         lambda g: f'Security check failed: {g[0]}'),
+        (r'^Исправление проверки безопасности: отклонений — (\d+)$',
+         lambda g: f'Security fix: {g[0]} issues'),
+        (r'^Восстановление из карантина: (\d+) объектов$',
+         lambda g: f'Restoring from quarantine: {g[0]} objects'),
+        (r'^Ошибка восстановления: (.*)$',
+         lambda g: f'Restore error: {g[0]}'),
+        (r'^Удаление из карантина: (\d+) объектов$',
+         lambda g: f'Deleting from quarantine: {g[0]} objects'),
+        (r'^Карантин: удалено записей — (\d+), ошибок — (\d+)$',
+         lambda g: f'Quarantine: deleted — {g[0]}, errors — {g[1]}'),
+        (r'^Ошибка очистки карантина: (.*)$',
+         lambda g: f'Quarantine clear error: {g[0]}'),
+        (r'^  • \[(.+?)\] (.+?): (.+?) → нужно (.+)$',
+         lambda g: '  • [{}] {}: {} → should be {}'.format(
+             _TRANSLATIONS.get(g[0], g[0]),
+             _TRANSLATIONS.get(g[1], g[1]), g[2],
+             _TRANSLATIONS.get(g[3], g[3]))),
+        (r'^«Рекомендовано»: отмечено (\d+) из (\d+) исправляемых '
+         r'\(важные исправления без риска для сети и устройств\)$',
+         lambda g: 'Recommended: marked {} of {} fixable '
+                   '(important fixes without network/device risk)'.format(*g)),
+    )
+    for pattern, render in dynamic:
+        match = re.match(pattern, message)
+        if match:
+            return render(match.groups())
+    return message
 
 
 def decimal(value: float) -> str:

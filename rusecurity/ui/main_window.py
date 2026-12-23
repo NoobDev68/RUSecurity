@@ -202,4 +202,4 @@ class MainWindow(QMainWindow):
 
     def append_log(self, message: str) -> None:
         self.log_page.append(message)
-        self.statusBar().showMessage(message, 6000)
+        self.statusBar().showMessage(i18n.log_text(message), 6000)
